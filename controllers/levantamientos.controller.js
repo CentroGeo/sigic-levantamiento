@@ -465,7 +465,7 @@ levantamientosController.createLevantamiento = async (req, res) => {
   console.log(req.body);
   let sql_insert = "";
   let json_respuestas = null;
-  let array_multimedia = [];
+  const adjuntos = (req.files || []).map(file => ({ fileName: file.path, mimeType: file.mimetype }));
   let isFromGallery = false; //por default
   let in_situ = true; //por default
 
@@ -566,7 +566,7 @@ levantamientosController.createLevantamiento = async (req, res) => {
         req.body.id_proyecto,
         json_respuestas,
         req.body.datos_usuario,
-        JSON.stringify([]),
+        JSON.stringify(adjuntos),
         req.body.ubicacion_sensible,
         estado,
         municipio,
