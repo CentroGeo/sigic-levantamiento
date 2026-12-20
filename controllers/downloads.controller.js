@@ -1,3 +1,4 @@
+const { nuevaRutaExportacion, resolverExportacion } = require('../helpers/archivosExportacion');
 const { permisoRevision } = require('../helpers/permisoRevision');
 const { databasePool } = require('../postgres.db');
 const moment = require('moment')
@@ -164,12 +165,14 @@ downloadsController.listUserDownload = async (req, res) => {
 downloadsController.removeUserDownload = async (req, res) => {
 	try {
 		// Elimina la descarga de la base de datos
-		const { rows } = await databasePool.query({
+		const { rowCount } = await databasePool.query({
 			text: `
 				DELETE FROM public.descargas
-				WHERE id = ${req.params.id}
+				WHERE id = $1 AND usuario_id = $2
 			`,
+			values: [req.params.id, req.user.email]
 		});
+		if (!rowCount) return res.status(404).send({ message: "Descarga no disponible." });
 
 		// Retorna un mensaje de descarga removido
 		return res.status(200).json({
@@ -227,10 +230,10 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 		console.log(req.body)
 
 		let arrIDLevantamiento = []
-		let idUsuario, nombreArchivo, descripcionArchivo = null
+		const idUsuario = req.user.email;
+		let nombreArchivo, descripcionArchivo = null
 		let statusLev = "NO REVISADO"
 		let filepath = ""
-		let filepathIncomplete = ""
 
 		let fechaLevantamiento = null
 		let info = {}
@@ -242,27 +245,16 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 		let mediaArr = {}
 		let rows = null
 		let result = null
-		let downloadsDir = "./downloads"
 
 		if (req.body.idLevantamiento != undefined)
 			arrIDLevantamiento = req.body.idLevantamiento
-		if (req.body.userIDRequester != undefined)
-			idUsuario = req.body.userIDRequester
 		if (req.body.nameFileToExport != undefined)
 			nombreArchivo = req.body.nameFileToExport
 		if (req.body.descriptionFileToExport != undefined)
 			descripcionArchivo = req.body.descriptionFileToExport
 
 
-		fs.exists(downloadsDir, exist => {   //revisa si existe el directorio "downloads", si no, lo crea
-			if (!exist) {
-				return fs.mkdir(downloadsDir, { recursive: true }, error => console.log("e"))
-			}
-			// return cb(null, downloadsDir)
-		})
-
-		filepathIncomplete = (nombreArchivo + "_" + new Date().toLocaleString('es-MX', { timezone: 'America/Mexico_City' })).replace(/[&\/\\#, +()$~%.'":*?<>{}]/g, '_');
-		filepath = "./downloads/" + filepathIncomplete + ".zip"
+		filepath = await nuevaRutaExportacion();
 
 		let query2 = `
 		SELECT t1.id_proyecto, t1.nombre_proyecto, to_json(array_agg(row_to_json(t1))) as levantamientos
@@ -271,17 +263,19 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 				FROM levantamientos l 
 				left join proyectos AS proys ON l.id_proyecto = proys.id
 				WHERE l.status = 'APROBADO'	
-				and l.id = ${req.body.idLevantamiento}
+				AND l.id = $2 AND (l.usuario_id = $1 OR ${permisoRevision("l")})
 			) as t1
 		group by t1.id_proyecto, t1.nombre_proyecto`;
 		//AND l.id IN (${arrIDLevantamiento})
 		const rows2 = await databasePool.query({
-			text: query2
+			text: query2,
+			values: [idUsuario, arrIDLevantamiento]
 		});
 
 		const zip = new JSZip();
 
 		result = rows2.rows
+		if (!result.length) return res.status(404).send({ message: "Aporte no disponible para exportar." });
 
 		result.forEach(projects => {
 			arrLevantamientosToExport = []
@@ -888,16 +882,14 @@ downloadsController.updateStatusReviewer = async (req, res) => {
 downloadsController.listOwnerDownloads = async (req, res) => {
 	try {
 		if (!req.body.project_id) return res.status(400).send({ message: "Id de proyecto faltante" });
-		if (!req.body.user_id) return res.status(400).send({ message: "user id faltante" });
 		if (!req.body.project_name) return res.status(400).send({ message: "nombre del proyecto faltante" });
 
 		let statusLev = "NO REVISADO"
-		let idUsuario = req.body.user_id
+		const idUsuario = req.user.email;
 		let nombreArchivo = req.body.project_name
 		let descripcionArchivo = req.body.descriptionFileToExport
 		let idProyecto = req.body.project_id
 		let filepath = ""
-		let filepathIncomplete = ""
 		let arrFileMedia = [];
 		let fechaLevantamiento = null
 		let info = {}
@@ -908,8 +900,7 @@ downloadsController.listOwnerDownloads = async (req, res) => {
 
 
 
-		filepathIncomplete = (new Date().toLocaleString('es-MX', { timezone: 'America/Mexico_City' })).replace(/[&\/\\#, +()$~%.'":*?<>{}]/g, '_');
-		filepath = req.body.project_name + "_levantamientos_aprobados_" + filepathIncomplete + ".zip"
+		filepath = await nuevaRutaExportacion();
 
 		const { rows } = await databasePool.query({
 			text: `
@@ -917,9 +908,16 @@ downloadsController.listOwnerDownloads = async (req, res) => {
 				FROM levantamientos l 
 				LEFT JOIN proyectos AS proys ON l.id_proyecto = proys.id
 				WHERE l.status = 'APROBADO'
-				AND l.id_proyecto = ${req.body.project_id}
-			`
+				AND l.id_proyecto = $2
+				AND (proys.id_propietario = $1 OR EXISTS (
+					SELECT 1 FROM public.proyectos_usuarios pu
+					WHERE pu.proyecto_id = proys.id AND pu.correo = $1
+					  AND pu.rol IN ('administrar', 'revisar')
+				))
+			`,
+			values: [idUsuario, idProyecto]
 		});
+		if (!rows.length) return res.status(404).send({ message: "Proyecto sin aportes disponibles para exportar." });
 
 		rows.forEach(levantamiento => {
 			mediaArr = JSON.parse(levantamiento.media_array)
@@ -1025,5 +1023,27 @@ downloadsController.listOwnerDownloads = async (req, res) => {
 		});
 	}
 }
+
+downloadsController.downloadApprovedFile = async (req, res, next) => {
+  try {
+    const { rows } = await databasePool.query({
+      text: `SELECT file_path, nombre_descarga
+        FROM public.descargas
+        WHERE id = $1 AND usuario_id = $2 AND status = 'APROBADO'`,
+      values: [req.params.id, req.user.email]
+    });
+    const file = rows[0] && await resolverExportacion(rows[0].file_path);
+    if (!file) return res.status(404).json({ message: 'Descarga no disponible.' });
+
+    res.set('Cache-Control', 'private, no-store');
+    const label = String(rows[0].nombre_descarga || 'resultados').replace(/[\\/\r\n]/g, '_');
+    const name = label.toLowerCase().endsWith('.zip') ? label : label + '.zip';
+    return res.download(file, name, (error) => {
+      if (error) next(error);
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
 
 module.exports = downloadsController;
