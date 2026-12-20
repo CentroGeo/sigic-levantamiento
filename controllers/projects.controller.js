@@ -12,6 +12,15 @@ const Mailer = require("../helpers/Mailer");
 
 const projectsController = {};
 
+const puedeAdministrarProyecto = `(
+  p.id_propietario = $1 OR EXISTS (
+    SELECT 1 FROM public.proyectos_usuarios acceso
+    WHERE acceso.proyecto_id = p.id AND acceso.correo = $1 AND acceso.rol = 'administrar'
+  )
+)`;
+const rolesParticipante = new Set(['administrar', 'revisar', 'aporta', 'ver']);
+
+
 /*********** Sección API de Proyectos *****************/
 
 /**
@@ -455,12 +464,17 @@ projectsController.getRegisterProject = async (req, res) => {
         count(l2.id) as num_aportaciones
       FROM public.proyectos as l
       LEFT JOIN public.levantamientos l2 on l2.id_proyecto = l.id
-      WHERE l.id_propietario = $1 AND l.id = $2
+      WHERE l.id = $2 AND (
+        l.id_propietario = $1 OR EXISTS (
+          SELECT 1 FROM public.proyectos_usuarios acceso
+          WHERE acceso.proyecto_id = l.id AND acceso.correo = $1 AND acceso.rol = 'administrar'
+        ) OR ($3::boolean AND l.status IN ('EN REVISION', 'APROBADO', 'RECHAZADO'))
+      )
       GROUP BY l.id
       ORDER BY l.id DESC
     `;
 
-    const { rows } = await databasePool.query({ text: query, values: [userEmail, id] });
+    const { rows } = await databasePool.query({ text: query, values: [userEmail, id, req.user.puedeRevisarProyectos === true] });
 
     return res.status(200).send({
       proyectos: rows
@@ -551,7 +565,7 @@ projectsController.createProject = async (req, res) => {
       institucion: req.body.institucion,
       imagen: url_first_image,
       activo: true,
-      id_propietario: req.body.id_propietario,
+      id_propietario: req.user.email,
       fecha_creacion: new Date(),
       ficha_proyecto: req.body.ficha_proyecto,
       status: "SIN EVALUAR",
@@ -685,6 +699,12 @@ projectsController.updateProject = async (req, res) => {
   let esInstitucion = req.body.esInstitucion == "1" ? true : false;
 
   try {
+    const privacy = req.body.isPrivate;
+    if (privacy !== undefined && ![true, false, 'true', 'false'].includes(privacy)) {
+      return res.status(400).json({ message: 'El valor de privacidad no es válido.' });
+    }
+    const makePrivate = privacy === true || privacy === 'true';
+    const publish = privacy === false || privacy === 'false';
     const fields = {
       nombre: req.body.nombre,
       categoria: req.body.categoria, // cambiar descripcion por categoria
@@ -695,7 +715,8 @@ projectsController.updateProject = async (req, res) => {
       instrucciones: req.body.instrucciones, // instrucciones
       producto: req.body.producto,
       es_institucion: esInstitucion,
-      es_privada: req.body.isPrivate !== undefined ? !!req.body.isPrivate : undefined,
+      es_privada: privacy === undefined ? undefined : makePrivate,
+      status: makePrivate ? 'SIN EVALUAR' : undefined,
     };
 
     const filteredEntries = Object.entries(fields)
@@ -708,37 +729,41 @@ projectsController.updateProject = async (req, res) => {
     }
 
     const setClause = filteredEntries
-      .map(([key], index) => `${key === 'ficha_proyecto' ? `${key}=$${index + 1}::jsonb` : `${key}=$${index + 1}`}`)
+      .map(([key], index) => `${key === 'ficha_proyecto' ? `${key}=$${index + 2}::jsonb` : `${key}=$${index + 2}`}`)
       .join(', ');
 
-    const values = filteredEntries.map(([_, value]) => value);
+    const values = [req.user.email, ...filteredEntries.map(([_, value]) => value)];
     values.push(req.params.id);
 
 
     const query = `
-      UPDATE public.proyectos
+      UPDATE public.proyectos p
       SET ${setClause}
-      WHERE id=$${values.length}
+      WHERE p.id = $${values.length} AND ${puedeAdministrarProyecto}
+        ${publish ? "AND p.status = 'APROBADO'" : ''}
       RETURNING *
     `;
 
-    console.log(query, values)
 
     const { rows } = await databasePool.query({
       text: query,
       values,
     });
 
+    if (!rows.length) {
+      return res.status(404).send({ message: 'Proyecto no disponible para este cambio.' });
+    }
+
     const url_first_image = req.file ? req.file.path : null;
     if (url_first_image) {
-      if (rows[0].imagen) fs.unlinkSync(rows[0].imagen);
-
-      await databasePool.query({
-        text: `UPDATE public.proyectos
-                    SET imagen = $1
-        	        WHERE id = $2`,
-        values: [url_first_image, req.params.id]
+      const { rowCount } = await databasePool.query({
+        text: `UPDATE public.proyectos p
+                    SET imagen = $2
+                    WHERE p.id = $3 AND ${puedeAdministrarProyecto}`,
+        values: [req.user.email, url_first_image, req.params.id]
       });
+      if (!rowCount) return res.status(404).send({ message: 'Proyecto no disponible para este cambio.' });
+      if (rows[0].imagen) fs.unlink(rows[0].imagen, () => {});
     }
 
     return res.status(200).send({
@@ -879,28 +904,19 @@ projectsController.deactivateProject = async (req, res) => {
  *  
  */
 projectsController.sharedProjectsUserList = async (req, res) => {
-  if (!req.body.user_id)
-    return res.status(400).send({ message: "Falta el email del usuario" });
-
-  const project = req.params.project;
-
   try {
     const { rows } = await databasePool.query({
-      text: `
-        SELECT *
-        FROM public.proyectos_usuarios
-        WHERE proyecto_id = $1
-        order by id
-      `,
-      values: [
-        project
-      ]
+      text: `SELECT COALESCE(
+          json_agg(pu ORDER BY pu.id) FILTER (WHERE pu.id IS NOT NULL), '[]'::json
+        ) AS usuarios
+        FROM public.proyectos p
+        LEFT JOIN public.proyectos_usuarios pu ON pu.proyecto_id = p.id
+        WHERE p.id = $2 AND ${puedeAdministrarProyecto}
+        GROUP BY p.id`,
+      values: [req.user.email, req.params.project],
     });
-
-    return res.status(200).send({
-      usuarios: rows
-    });
-
+    if (!rows.length) return res.status(404).send({ message: 'Proyecto no disponible.' });
+    return res.status(200).send({ usuarios: rows[0].usuarios });
   } catch (error) {
     return res.status(400).send({ message: error.message });
   }
@@ -952,63 +968,32 @@ projectsController.sharedProjectsUserList = async (req, res) => {
  *                   description: Estado de la operaci n
  */
 projectsController.sharedProjectsUserAdd = async (req, res) => {
-  // Verifica si el usuario proporcion&oacute; el email del usuario
-  if (!req.body.user_id)
-    return res.status(400).send({ message: "Falta el email del usuario" });
-
-  // Obtiene el id del proyecto
-  const project = req.params.project;
+  const { email, rol, message } = req.body || {};
+  if (typeof email !== 'string' || !email.trim() || !rolesParticipante.has(rol)) {
+    return res.status(400).send({ message: 'Indica un correo y un rol de participante válido.' });
+  }
+  const correo = email.trim();
 
   try {
-    // Inserta el usuario en la tabla proyectos_usuarios
     const { rows } = await databasePool.query({
-      text: `
-        INSERT INTO 
-        public.proyectos_usuarios (
-          proyecto_id, 
-          correo, 
-          rol, 
-          created_date,
-          es_notificado,
-          texto
-        ) VALUES (
-          $1, 
-          $2, 
-          $3, 
-          $4,
-          $5,
-          $6
-        )
-      `,
-      values: [
-        project,
-        req.body.email,
-        req.body.rol,
-        new Date(),
-        true,
-        req.body.message
-      ]
+      text: `INSERT INTO public.proyectos_usuarios
+          (proyecto_id, correo, rol, created_date, es_notificado, texto)
+        SELECT p.id, $3, $4, $5, true, $6 FROM public.proyectos p
+        WHERE p.id = $2 AND ${puedeAdministrarProyecto}
+        RETURNING *`,
+      values: [req.user.email, req.params.project, correo, rol, new Date(), message],
     });
+    if (!rows.length) return res.status(404).send({ message: 'Proyecto no disponible.' });
 
     try {
       const mailer = new Mailer();
-  
       mailer.templateGuestUser();
-      await mailer.send("Invitación a participar ", req.body.email);
+      await mailer.send('Invitación a participar ', correo);
     } catch (error) {
-      console.log(error)
+      console.log(error);
     }
-
-
-    // Regresa el usuario insertado
-    return res.status(200).send({
-      status: "Usuario guardado",
-      usuarios: rows[0]
-    });
-
+    return res.status(200).send({ status: 'Usuario guardado', usuarios: rows[0] });
   } catch (error) {
-    // Regresa un error en caso de que algo salga mal
-    console.log(error)
     return res.status(400).send({ message: error.message });
   }
 };
@@ -1044,33 +1029,15 @@ projectsController.sharedProjectsUserAdd = async (req, res) => {
  *                   description: Estado de la operaci n
  */
 projectsController.sharedProjectsUserRemove = async (req, res) => {
-  // Verifica si el usuario proporcion&oacute; el email del usuario
-  if (!req.body.user_id)
-    return res.status(400).send({ message: "Falta el email del usuario" });
-
-  // Obtiene el id del proyecto
-  const project = req.params.project;
-  const id = req.params.user_id;
-
   try {
-    // Elimina el usuario de la tabla proyectos_usuarios
-    await databasePool.query({
-      text: `
-        DELETE FROM public.proyectos_usuarios
-        WHERE id = $1
-      `,
-      values: [
-        id
-      ]
+    const { rowCount } = await databasePool.query({
+      text: `DELETE FROM public.proyectos_usuarios pu USING public.proyectos p
+        WHERE p.id = $2 AND pu.proyecto_id = p.id AND pu.id = $3 AND ${puedeAdministrarProyecto}`,
+      values: [req.user.email, req.params.project, req.params.user_id],
     });
-
-    // Regresa el usuario eliminado
-    return res.status(200).send({
-      'status': 'Usuario eliminado'
-    });
-
+    if (!rowCount) return res.status(404).send({ message: 'Participante no disponible en este proyecto.' });
+    return res.status(200).send({ status: 'Usuario eliminado' });
   } catch (error) {
-    // Regresa un error en caso de que algo salga mal
     return res.status(400).send({ message: error.message });
   }
 };
@@ -1122,35 +1089,19 @@ projectsController.sharedProjectsUserRemove = async (req, res) => {
  * 
  */
 projectsController.sharedProjectsUserUpdate = async (req, res) => {
-  // Verifica si el usuario proporcion&oacute; el email del usuario
-  if (!req.body.user_id)
-    return res.status(400).send({ message: "Falta el email del usuario" });
-
-  // Obtiene el id del proyecto y el id del usuario
-  const project = req.params.project;
-  const id = req.params.user_id;
+  if (!rolesParticipante.has(req.body?.rol)) {
+    return res.status(400).send({ message: 'El rol de participante no es válido.' });
+  }
 
   try {
-    // Actualiza el rol del usuario en la tabla proyectos_usuarios
-    await databasePool.query({
-      text: `
-        UPDATE public.proyectos_usuarios
-        SET rol = $1
-        WHERE id = $2
-      `,
-      values: [
-        req.body.rol,
-        id
-      ]
+    const { rowCount } = await databasePool.query({
+      text: `UPDATE public.proyectos_usuarios pu SET rol = $4 FROM public.proyectos p
+        WHERE p.id = $2 AND pu.proyecto_id = p.id AND pu.id = $3 AND ${puedeAdministrarProyecto}`,
+      values: [req.user.email, req.params.project, req.params.user_id, req.body.rol],
     });
-
-    // Regresa el usuario actualizado
-    return res.status(200).send({
-      'status': 'Usuario actualizado'
-    });
-
+    if (!rowCount) return res.status(404).send({ message: 'Participante no disponible en este proyecto.' });
+    return res.status(200).send({ status: 'Usuario actualizado' });
   } catch (error) {
-    // Regresa un error en caso de que algo salga mal
     return res.status(400).send({ message: error.message });
   }
 };
@@ -1242,10 +1193,8 @@ projectsController.raisingProjectsUserList = async (req, res) => {
  */
 projectsController.reviewerProjects = async (req, res) => {
   try {
-    const userEmail = req.body.email;
-
-    if (!userEmail) {
-      return res.status(400).send({ message: "Correo electr nico faltante" });
+    if (!req.user.puedeRevisarProyectos) {
+      return res.status(403).send({ message: 'Tu cuenta no puede revisar proyectos.' });
     }
 
     const page = parseInt(req.body.page, 12) || 1;
@@ -1341,63 +1290,34 @@ projectsController.reviewerProjects = async (req, res) => {
  *                   type: string
  */
 projectsController.reviewerProjectsStatus = async (req, res) => {
+  const { status, report, es_notificado } = req.body || {};
+  if (!['EN REVISION', 'APROBADO', 'RECHAZADO'].includes(status)) {
+    return res.status(400).send({ message: 'El estado solicitado no es válido.' });
+  }
+  const envio = status === 'EN REVISION';
+  if (!envio && !req.user.puedeRevisarProyectos) {
+    return res.status(403).send({ message: 'Tu cuenta no puede revisar proyectos.' });
+  }
+
   try {
-    // Actualiza el estado de notificado de un levantamiento
-    if (!req.body.status)
-      return res.status(400).send({ message: "Estado faltante" });
-    // if (!req.body.report)
-    //   return res.status(400).send({ message: "Reporte faltante" });
-    // if (!req.body.user_id)
-    //   return res.status(400).send({ message: "ID faltante" });
-    
-    values = [];
-    fields = [];
-    let index = 1;
-
-    values.push(req.body.status)
-    fields.push(`status = $${index++}`)
-
-    if(req.body.user_id){
-      values.push(req.body.user_id)
-      fields.push(`id_curador = $${index++}`)
-
-      values.push(new Date())
-      fields.push(`fecha_aceptacion = $${index++}`)
-    }
-
-    if(req.body.report){
-      values.push(req.body.report)
-      fields.push(`comentario_curador = $${index++}`)
-    }
-    
-
-    if(req.body.es_notificado){
-      values.push(req.body.es_notificado)
-      fields.push(`es_notificado = $${index++}`)
-    }
-
-    values.push(req.params.id)
-
-    query = `
-      UPDATE public.proyectos
-      SET ${fields.join(", ")}
-      WHERE id = $${index}
-    `
-    const updateSql = {
-      text: query,
-      values: values
+    const consulta = envio ? {
+      text: `UPDATE public.proyectos p
+        SET status = 'EN REVISION', es_privada = true
+        WHERE p.id = $2 AND p.activo = true AND ${puedeAdministrarProyecto}
+          AND p.status IN ('SIN EVALUAR', 'RECHAZADO', 'APROBADO')`,
+      values: [req.user.email, req.params.id],
+    } : {
+      text: `UPDATE public.proyectos p
+        SET status = $3, id_curador = $1, fecha_aceptacion = CURRENT_TIMESTAMP,
+          comentario_curador = COALESCE($4, p.comentario_curador),
+          es_notificado = COALESCE($5, p.es_notificado), es_privada = ($3 <> 'APROBADO')
+        WHERE p.id = $2 AND p.activo = true AND p.status = 'EN REVISION'`,
+      values: [req.user.email, req.params.id, status, report ?? null, es_notificado ?? null],
     };
-
-    // Ejecuta la consulta de actualizaci n
-    const { rows } = await databasePool.query(updateSql);
-
-    // Devuelve una respuesta con el estado de la operaci n
-    return res.status(200).send({
-      status: "ok",
-      message: "proyecto actualizado"
-    });
+    const { rowCount } = await databasePool.query(consulta);
+    if (!rowCount) return res.status(404).send({ message: 'Proyecto no disponible para este cambio.' });
+    return res.status(200).send({ status: 'ok', message: 'Proyecto actualizado' });
   } catch (error) {
-    // Devuelve una respuesta con el mensaje de error
     return res.status(400).send({ message: error.message });
   }
 };

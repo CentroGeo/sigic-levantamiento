@@ -16,7 +16,7 @@ function getKey(header, callback) {
 }
 
 function validarToken(req, res, next) {
-  const token = /^Bearer ([^\\s]+)$/i.exec(req.get('Authorization') || '')?.[1];
+  const token = /^Bearer ([^\s]+)$/i.exec(req.get('Authorization') || '')?.[1];
   if (!token) {
     return res.status(401).json({ message: 'Inicia sesión para continuar.' });
   }
@@ -31,7 +31,12 @@ function validarToken(req, res, next) {
       return res.status(401).json({ message: 'La sesión no tiene una identidad válida para Levantamiento.' });
     }
 
-    req.user = { email: claims.email.trim() };
+    const roles = [claims.realm_access?.roles, claims.resource_access?.[claims.azp]?.roles]
+      .flatMap(group => Array.isArray(group) ? group : []);
+    req.user = {
+      email: claims.email.trim(),
+      puedeRevisarProyectos: roles.includes('levantamiento-admin') || roles.includes('administracion-superusuario'),
+    };
     next();
   });
 }
