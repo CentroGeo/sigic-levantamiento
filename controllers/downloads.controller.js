@@ -1,3 +1,4 @@
+const { paginaValida, estadoValido } = require('../helpers/filtrosLevantamiento');
 const { nuevaRutaExportacion, resolverExportacion } = require('../helpers/archivosExportacion');
 const { permisoRevision } = require('../helpers/permisoRevision');
 const { databasePool } = require('../postgres.db');
@@ -80,7 +81,11 @@ const downloadsController = {};
 downloadsController.listUserDownload = async (req, res) => {
 	try {
 		// Obtiene la lista de descargas de un usuario
-		const page = parseInt(req.query.page, 12) || 1;
+		if (!estadoValido(req.body?.status, 'descarga')) {
+		  return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+		}
+		const page = paginaValida(req.query.page);
+		if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
 		const limit = 12;
 		const offset = (page - 1) * limit;
 
@@ -104,7 +109,7 @@ downloadsController.listUserDownload = async (req, res) => {
 			databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
 		]);
 
-		const total = parseInt(countRows[0].total, 12);
+		const total = Number(countRows[0].total);
 		const totalPages = Math.ceil(total / limit);
 
 		return res.status(200).send({
@@ -681,7 +686,11 @@ downloadsController.userDownloadRegisters = async (req, res) => {
  */
 downloadsController.listReviewer = async (req, res) => {
 	try {
-		const page = parseInt(req.query.page, 12) || 1;
+		if (!estadoValido(req.body?.status, 'descarga')) {
+		  return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+		}
+		const page = paginaValida(req.query.page);
+		if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
 		const limit = 12;
 		const offset = (page - 1) * limit;
 		
@@ -706,7 +715,7 @@ downloadsController.listReviewer = async (req, res) => {
 			databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
 		]);
 		
-		const total = parseInt(countRows[0].total, 12);
+		const total = Number(countRows[0].total);
 		const totalPages = Math.ceil(total / limit)
 	  
 		return res.status(200).send({

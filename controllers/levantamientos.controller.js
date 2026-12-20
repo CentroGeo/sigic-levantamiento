@@ -1,3 +1,4 @@
+const { paginaValida, estadoValido, idValido } = require('../helpers/filtrosLevantamiento');
 const { permisoRevision } = require('../helpers/permisoRevision');
 const { databasePool } = require("../postgres.db");
 const wellknown = require("wellknown");
@@ -874,7 +875,11 @@ levantamientosController.getRegisterV2 = async (req, res) => {
  */
 levantamientosController.listUser = async (req, res) => {
   try {
-    const page = parseInt(req.query.page, 12) || 1;
+    if (!estadoValido(req.body?.status, 'aporte')) {
+      return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+    }
+    const page = paginaValida(req.query.page);
+    if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
     const limit = 12;
     const offset = (page - 1) * limit;
 
@@ -899,7 +904,7 @@ levantamientosController.listUser = async (req, res) => {
       databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
     ]);
 
-    const total = parseInt(countRows[0].total, 12);
+    const total = Number(countRows[0].total);
     const totalPages = Math.ceil(total / limit)
 
     return res.status(200).send({
@@ -959,14 +964,17 @@ levantamientosController.listUser = async (req, res) => {
  *                     description: ID of the user who sent the message
  */
 levantamientosController.listChat = async (req, res) => {
+  if (!idValido(req.body?.id)) return res.status(400).send({ message: 'Identificador no válido.' });
+
   await databasePool
     .query({
       text: `
 			SELECT l.*
       FROM public.levantamientos_mensajes as l
-			where levantamiento_id = ${req.body.id}
+			where levantamiento_id = $1
 			order by fecha_hora asc
-		`
+		`,
+      values: [req.body.id]
     })
     .then(result => res.status(201).json(result.rows))
     .catch(error => res.status(400).send(error));
@@ -1220,7 +1228,11 @@ levantamientosController.chatCreator = async (req, res) => {
  */
 levantamientosController.listReviewer = async (req, res) => {
   try {
-    const page = parseInt(req.query.page, 12) || 1;
+    if (!estadoValido(req.body?.status, 'aporte')) {
+      return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+    }
+    const page = paginaValida(req.query.page);
+    if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
     const limit = 12;
     const offset = (page - 1) * limit;
 
@@ -1245,7 +1257,7 @@ levantamientosController.listReviewer = async (req, res) => {
       databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
     ]);
 
-    const total = parseInt(countRows[0].total, 12);
+    const total = Number(countRows[0].total);
     const totalPages = Math.ceil(total / limit)
 
     return res.status(200).send({

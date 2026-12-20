@@ -1,3 +1,4 @@
+const { paginaValida, estadoValido, idValido, correoValido } = require('../helpers/filtrosLevantamiento');
 const { databasePool } = require("../postgres.db");
 const wellknown = require("wellknown");
 
@@ -86,7 +87,8 @@ const rolesParticipante = new Set(['administrar', 'revisar', 'aporta', 'ver']);
  */
 projectsController.publicProjects = async (req, res) => {
   try {
-    const page = parseInt(req.query.page, 12) || 1;
+    const page = paginaValida(req.query.page);
+    if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
     const limit = 12;
     const offset = (page - 1) * limit;
 
@@ -108,7 +110,7 @@ projectsController.publicProjects = async (req, res) => {
     const countQuery = `
       SELECT COUNT(*) AS total
       FROM public.proyectos
-      WHERE es_privada = false
+      WHERE es_privada = false AND activo = true
     `;
 
     const [{ rows: proyectos }, { rows: countRows }] = await Promise.all([
@@ -116,7 +118,7 @@ projectsController.publicProjects = async (req, res) => {
       databasePool.query(countQuery)
     ]);
 
-    const total = parseInt(countRows[0].total, 12);
+    const total = Number(countRows[0].total);
     const totalPages = Math.ceil(total / limit)
 
     return res.status(200).send({
@@ -210,7 +212,8 @@ projectsController.ownprojects = async (req, res) => {
     const userEmail = req.user.email;
 
 
-    const page = parseInt(req.body.page, 12) || 1;
+    const page = paginaValida(req.body.page);
+    if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
     const limit = 12;
     const offset = (page - 1) * limit;
 
@@ -233,7 +236,7 @@ projectsController.ownprojects = async (req, res) => {
     const countQuery = `
       SELECT COUNT(*) AS total
       FROM public.proyectos AS l
-      WHERE l.id_propietario = $1
+      WHERE l.id_propietario = $1 AND l.activo = true
     `;
 
     const [{ rows: proyectos }, { rows: countRows }] = await Promise.all([
@@ -241,7 +244,7 @@ projectsController.ownprojects = async (req, res) => {
       databasePool.query({ text: countQuery, values: [userEmail] })
     ]);
 
-    const total = parseInt(countRows[0].total, 12);
+    const total = Number(countRows[0].total);
     const totalPages = Math.ceil(total / limit)
 
     return res.status(200).send({
@@ -338,7 +341,8 @@ projectsController.sharedProjects = async (req, res) => {
     const userEmail = req.user.email;
 
 
-    const page = parseInt(req.body.page, 12) || 1;
+    const page = paginaValida(req.body.page);
+    if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
     const limit = 12;
     const offset = (page - 1) * limit;
 
@@ -355,6 +359,7 @@ projectsController.sharedProjects = async (req, res) => {
       WHERE 
         pu.correo = $1
         AND pu.rol IN ('administrar', 'revisar', 'aporta', 'ver')
+        AND l.activo = true
         AND l.activo=true
       GROUP BY l.id, pu.rol
       ORDER BY l.id DESC
@@ -369,6 +374,7 @@ projectsController.sharedProjects = async (req, res) => {
       WHERE 
         pu.correo = $1
         AND pu.rol IN ('administrar', 'revisar', 'aporta', 'ver')
+        AND l.activo = true
     `;
 
     const [{ rows: proyectos }, { rows: countRows }] = await Promise.all([
@@ -376,7 +382,7 @@ projectsController.sharedProjects = async (req, res) => {
       databasePool.query({ text: countQuery, values: [userEmail] })
     ]);
 
-    const total = parseInt(countRows[0].total, 12);
+    const total = Number(countRows[0].total);
     const totalPages = Math.ceil(total / limit)
 
     return res.status(200).send({
@@ -1107,7 +1113,9 @@ projectsController.sharedProjectsUserUpdate = async (req, res) => {
 };
 
 projectsController.raisingProjectsUserList = async (req, res) => {
-  if (!req.body.email)
+  if (!idValido(req.params.project)) return res.status(400).send({ message: 'Identificador no válido.' });
+
+  if (!correoValido(req.body?.email))
     return res.status(400).send({ message: "Correo electrónico faltante" });
 
   let query = `
@@ -1118,12 +1126,13 @@ projectsController.raisingProjectsUserList = async (req, res) => {
     inner join proyectos p on l.id_proyecto = p.id
 		LEFT join users uc on l.id_curador = uc.email
 		LEFT join users_info ic on uc.id = ic.user_id
-		where u.email = '${req.body.email}' and p.id = ${req.params.project}
+		where u.email = $1 AND p.id = $2
 	`;
 
   try {
     const { rows } = await databasePool.query({
-      text: query
+      text: query,
+      values: [req.body.email, req.params.project]
     });
 
     return res.status(200).send({
@@ -1197,7 +1206,11 @@ projectsController.reviewerProjects = async (req, res) => {
       return res.status(403).send({ message: 'Tu cuenta no puede revisar proyectos.' });
     }
 
-    const page = parseInt(req.body.page, 12) || 1;
+    if (!estadoValido(req.body?.status, 'proyecto')) {
+      return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+    }
+    const page = paginaValida(req.body.page);
+    if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
     const limit = 12;
     const offset = (page - 1) * limit;
     const status = req.body.status || '';
@@ -1230,7 +1243,7 @@ projectsController.reviewerProjects = async (req, res) => {
       databasePool.query({ text: countQuery, values: [status] })
     ]);
 
-    const total = parseInt(countRows[0].total, 12);
+    const total = Number(countRows[0].total);
     const totalPages = Math.ceil(total / limit)
 
     return res.status(200).send({
