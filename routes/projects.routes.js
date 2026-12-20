@@ -11,6 +11,10 @@ const filer = new Filer("proyectos", "imagen");
 
 //Apis para las vista de usuario 
 router.get('/public', projectsController.publicProjects);
+const { proyectoEnVisor, fichaPublica, entregarAdjunto } = require('../controllers/adjuntos.controller');
+router.get('/public/:id', proyectoEnVisor);
+router.get('/public/:id/contributions/:contributionId', fichaPublica);
+router.get('/public/:id/contributions/:contributionId/media/:index', entregarAdjunto(true));
 router.post('/own', validarToken, projectsController.ownprojects);
 router.post('/shared', validarToken, projectsController.sharedProjects);
 

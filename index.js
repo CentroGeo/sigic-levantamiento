@@ -41,7 +41,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 // Routes
 app.use('/api/schema/swagger-ui/', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
-app.use('/uploads', express.static('uploads'));
+app.use('/uploads/proyectos', express.static(path.resolve('uploads', 'proyectos')));
 
 app.use('/projects', require('./routes/projects.routes'));
 app.use('/raising', require('./routes/levantamientos.routes'));

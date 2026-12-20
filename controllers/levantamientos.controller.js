@@ -496,7 +496,10 @@ levantamientosController.createLevantamiento = async (req, res) => {
     let municipio = "";
     let localidad = "";
     let fecha_levantamiento = new Date();
-    let default_status = req.body.status || "NO REVISADO";
+    const default_status = req.body.status || "NO REVISADO";
+    if (!['NO REVISADO', 'SIN EVALUAR'].includes(default_status)) {
+      return res.status(400).send({ message: "El estado inicial del aporte no es válido." });
+    }
 
     console.log("REQ BODY", req.body)
     const { rows } = await databasePool.query({
@@ -526,7 +529,7 @@ levantamientosController.createLevantamiento = async (req, res) => {
                 entidad_nombre, 
                 institucion_nombre
               )
-                VALUES(
+                SELECT
                   $1, 
                   $2, 
                   $3, 
@@ -551,10 +554,19 @@ levantamientosController.createLevantamiento = async (req, res) => {
                   $21, 
                   $22, 
                   $23
+                WHERE EXISTS (
+                  SELECT 1 FROM public.proyectos p
+                  WHERE p.id = $10 AND p.activo IS TRUE AND (
+                    p.es_privada IS FALSE OR p.id_propietario = $1 OR EXISTS (
+                      SELECT 1 FROM public.proyectos_usuarios pu
+                      WHERE pu.proyecto_id = p.id AND pu.correo = $1
+                        AND pu.rol IN ('administrar', 'aporta')
+                    )
+                  )
                 )
                 returning *`,
       values: [
-        req.body.id_usuario,
+        req.user.email,
         req.body.titulo,
         fecha_levantamiento,
         new Date(),
@@ -592,6 +604,7 @@ levantamientosController.createLevantamiento = async (req, res) => {
         message: "Levantamiento guardado"
       });
     }
+    return res.status(404).send({ message: "Proyecto no disponible para aportar." });
   } catch (error) {
     console.log("Hubo un error al guardar el levantamiento:");
     console.log(error);

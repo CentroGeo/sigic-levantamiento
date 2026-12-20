@@ -13,10 +13,12 @@ const filer = new Filer("levantamientos");
 router.post("/user/list", validarToken, levantamientosController.listUser);
 
 //router.post("/user/create", levantamientosController.create);
-router.post("/user/create", filer.arrayUpload("media", 10), levantamientosController.createLevantamiento);
+router.post("/user/create", validarToken, filer.arrayUpload("media", 10), levantamientosController.createLevantamiento);
 router.delete("/user/register/:id", validarToken, levantamientosController.deleteLevantamiento);
 
 router.post('/user/register/v2', validarToken, levantamientosController.getRegisterV2);
+const { entregarAdjunto } = require('../controllers/adjuntos.controller');
+router.get('/user/register/:id/media/:index', validarToken, entregarAdjunto(false));
 //router.post('/user/register', levantamientosController.getRegister);
 //router.post("/user/update", auth.verifyToken, levantamientosController.update);
 
