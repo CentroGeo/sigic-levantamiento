@@ -198,11 +198,8 @@ projectsController.publicProjects = async (req, res) => {
  */
 projectsController.ownprojects = async (req, res) => {
   try {
-    const userEmail = req.body.email;
+    const userEmail = req.user.email;
 
-    if (!userEmail) {
-      return res.status(400).send({ message: "Correo electr&oacute;nico faltante" });
-    }
 
     const page = parseInt(req.body.page, 12) || 1;
     const limit = 12;
@@ -217,22 +214,22 @@ projectsController.ownprojects = async (req, res) => {
       FROM public.proyectos AS l
       LEFT JOIN public.levantamientos l2 on l2.id_proyecto = l.id
       WHERE 
-        l.id_propietario = '${userEmail}' and l.activo=true
+        l.id_propietario = $1 and l.activo=true
       GROUP BY l.id
       ORDER BY l.id DESC
-      LIMIT  $1
-      OFFSET $2
+      LIMIT $2
+      OFFSET $3
     `;
 
     const countQuery = `
       SELECT COUNT(*) AS total
       FROM public.proyectos AS l
-      WHERE l.id_propietario = '${userEmail}'
+      WHERE l.id_propietario = $1
     `;
 
     const [{ rows: proyectos }, { rows: countRows }] = await Promise.all([
-      databasePool.query({ text: query, values: [limit, offset] }),
-      databasePool.query(countQuery)
+      databasePool.query({ text: query, values: [userEmail, limit, offset] }),
+      databasePool.query({ text: countQuery, values: [userEmail] })
     ]);
 
     const total = parseInt(countRows[0].total, 12);
@@ -329,11 +326,8 @@ projectsController.ownprojects = async (req, res) => {
 
 projectsController.sharedProjects = async (req, res) => {
   try {
-    const userEmail = req.body.email;
+    const userEmail = req.user.email;
 
-    if (!userEmail) {
-      return res.status(400).send({ message: "Correo electr&oacute;nico faltante" });
-    }
 
     const page = parseInt(req.body.page, 12) || 1;
     const limit = 12;
@@ -350,13 +344,13 @@ projectsController.sharedProjects = async (req, res) => {
       INNER JOIN proyectos_usuarios pu ON l.id = pu.proyecto_id
       LEFT JOIN public.levantamientos l2 on l2.id_proyecto = l.id
       WHERE 
-        pu.correo = '${userEmail}'
+        pu.correo = $1
         AND pu.rol IN ('administrar', 'revisar', 'aporta', 'ver')
         AND l.activo=true
       GROUP BY l.id, pu.rol
       ORDER BY l.id DESC
-      LIMIT  $1
-      OFFSET $2
+      LIMIT $2
+      OFFSET $3
     `;
 
     const countQuery = `
@@ -364,13 +358,13 @@ projectsController.sharedProjects = async (req, res) => {
       FROM public.proyectos AS l
       INNER JOIN proyectos_usuarios pu ON l.id = pu.proyecto_id
       WHERE 
-        pu.correo = '${userEmail}'
+        pu.correo = $1
         AND pu.rol IN ('administrar', 'revisar', 'aporta', 'ver')
     `;
 
     const [{ rows: proyectos }, { rows: countRows }] = await Promise.all([
-      databasePool.query({ text: query, values: [limit, offset] }),
-      databasePool.query(countQuery)
+      databasePool.query({ text: query, values: [userEmail, limit, offset] }),
+      databasePool.query({ text: countQuery, values: [userEmail] })
     ]);
 
     const total = parseInt(countRows[0].total, 12);
@@ -450,7 +444,7 @@ projectsController.sharedProjects = async (req, res) => {
  */
 projectsController.getRegisterProject = async (req, res) => {
   try {
-    const userEmail = req.body.email;
+    const userEmail = req.user.email;
     const id = req.params.id;
 
     const query = `
@@ -461,12 +455,12 @@ projectsController.getRegisterProject = async (req, res) => {
         count(l2.id) as num_aportaciones
       FROM public.proyectos as l
       LEFT JOIN public.levantamientos l2 on l2.id_proyecto = l.id
-      WHERE l.id_propietario = '${userEmail}' and l.id=${id}
+      WHERE l.id_propietario = $1 AND l.id = $2
       GROUP BY l.id
       ORDER BY l.id DESC
     `;
 
-    const { rows } = await databasePool.query({ text: query });
+    const { rows } = await databasePool.query({ text: query, values: [userEmail, id] });
 
     return res.status(200).send({
       proyectos: rows
@@ -801,29 +795,31 @@ projectsController.updateProject = async (req, res) => {
  *       description: Bad Request
  */
 projectsController.deactivateProject = async (req, res) => {
-  if (!req.body.user_id)
-    return res.status(400).send({ message: "Falta el email del usuario" });
 
   // id_desactivado_por: es el id de quien hizo el  ltimo cambio de estado (activado o desactivado) del proyecto
   // fecha_desactivacion: es la fecha del  ltimo cambio de estado (activado o desactivado) del proyecto
 
   try {
-    await databasePool.query({
+    const { rowCount } = await databasePool.query({
       text: `
         UPDATE public.proyectos
           SET 
             fecha_desactivacion=$1, 
             id_desactivado_por=$2, 
             activo=$3
-        WHERE id=$4
+        WHERE id=$4 AND id_propietario=$2
       `,
       values: [
         new Date(),
-        req.body.user_id,
+        req.user.email,
         false,
         req.params.id
       ]
     });
+
+    if (!rowCount) {
+      return res.status(404).send({ message: "Proyecto no disponible." });
+    }
 
     return res.status(200).send({
       status: "Proyecto actualizado"

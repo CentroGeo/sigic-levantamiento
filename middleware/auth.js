@@ -1,50 +1,39 @@
-const jwt = require("jsonwebtoken");
-const jwksClient = require("jwks-rsa");
+const jwt = require('jsonwebtoken');
+const jwksClient = require('jwks-rsa');
 require('dotenv').config();
 
-const client = jwksClient({
-  jwksUri: process.env.SOCIALACCOUNT_OIDC_CERTS
-});
+const issuer = process.env.SOCIALACCOUNT_OIDC_ID_TOKEN_ISSUER;
+const jwksUri = process.env.SOCIALACCOUNT_OIDC_CERTS;
+const clients = new Set((process.env.LEVANTAMIENTO_OIDC_CLIENTS || 'sigic-admin,sigic-app')
+  .split(',').map(client => client.trim()).filter(Boolean));
+const client = jwksClient({ jwksUri });
 
 function getKey(header, callback) {
   client.getSigningKey(header.kid, (err, key) => {
     if (err) return callback(err);
-    const signingKey = key.getPublicKey();
-    callback(null, signingKey);
+    callback(null, key.getPublicKey());
   });
 }
 
 function validarToken(req, res, next) {
-    const auth = req.headers.authorization;
-    if (!auth) return res.status(401).send("Falta token");
-  
-    const token = auth.split(" ")[1];
+  const token = /^Bearer ([^\\s]+)$/i.exec(req.get('Authorization') || '')?.[1];
+  if (!token) {
+    return res.status(401).json({ message: 'Inicia sesión para continuar.' });
+  }
+  if (!issuer || !jwksUri) {
+    return res.status(503).json({ message: 'El servicio de autenticación no está disponible.' });
+  }
 
-    // jwt.verify(token, getKey, { issuer: "process.env.SOCIALACCOUNT_OIDC_ID_TOKEN_ISSUER" }, (err, decoded) => {
-    //     if (err) {
-    //       console.log("Error de verificación:", err.message);
-    //       return res.status(401).send("Token inválido ❌");
-    //     }
-    //     console.log("Token decodificado:", decoded);
-    //     req.user = decoded;
-    //     next();
-    //   });
+  jwt.verify(token, getKey, { issuer, algorithms: ['RS256'] }, (err, claims) => {
+    if (err || claims?.typ !== 'Bearer' || !claims.sub || !Number.isFinite(claims.exp)
+      || !clients.has(claims.azp) || typeof claims.email !== 'string'
+      || !claims.email.trim() || claims.email_verified !== true) {
+      return res.status(401).json({ message: 'La sesión no tiene una identidad válida para Levantamiento.' });
+    }
 
-    jwt.verify(
-      token,
-      getKey,
-      {
-        //audience: "sigic_geonode",
-        issuer: process.env.SOCIALACCOUNT_OIDC_ID_TOKEN_ISSUER
-      },
-      (err, decoded) => {
-        console.log(err)
-        if (err) return res.status(401).send("Token inválido ❌");
-        req.user = decoded;
-        next();
-      }
-    );
+    req.user = { email: claims.email.trim() };
+    next();
+  });
 }
-  
+
 module.exports = { validarToken };
-  

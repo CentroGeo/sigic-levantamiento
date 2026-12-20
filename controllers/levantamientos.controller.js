@@ -1,3 +1,4 @@
+const { permisoRevision } = require('../helpers/permisoRevision');
 const { databasePool } = require("../postgres.db");
 const wellknown = require("wellknown");
 
@@ -751,9 +752,9 @@ levantamientosController.getRegisterV2 = async (req, res) => {
             l.insitu, 
             l.ocultar_ficha
 				   FROM levantamientos l 
-				   WHERE id = $1 and respuestas_ficha is not null
+				   WHERE l.id = $2 AND (l.usuario_id = $1 OR ${permisoRevision("l")}) AND respuestas_ficha IS NOT NULL
 					`,
-      values: [req.body.id_levantamiento]
+      values: [req.user.email, req.body.id_levantamiento]
     });
 
     let respuestas = [];
@@ -864,27 +865,25 @@ levantamientosController.listUser = async (req, res) => {
     const limit = 12;
     const offset = (page - 1) * limit;
 
-    if (!req.body.email)
-      return res.status(400).send({ message: "Correo electr nico faltante" });
 
     let query = `
       SELECT 
         l.*, l.nombre as title, media_array as path_media_folder
       FROM levantamientos l
-      WHERE l.usuario_id = '${req.body.email}' and l.status = '${req.body.status}'
-      LIMIT  $1
-      OFFSET $2
+      WHERE l.usuario_id = $1 and l.status = $2
+      LIMIT $3
+      OFFSET $4
     `;
 
     const countQuery = `
       SELECT COUNT(*) AS total
       FROM levantamientos l
-      WHERE l.usuario_id = '${req.body.email}' and l.status = '${req.body.status}'
+      WHERE l.usuario_id = $1 and l.status = $2
     `;
 
     const [{ rows: levantamientos }, { rows: countRows }] = await Promise.all([
-      databasePool.query({ text: query, values: [limit, offset] }),
-      databasePool.query(countQuery)
+      databasePool.query({ text: query, values: [req.user.email, req.body.status ?? null, limit, offset] }),
+      databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
     ]);
 
     const total = parseInt(countRows[0].total, 12);
@@ -1212,33 +1211,25 @@ levantamientosController.listReviewer = async (req, res) => {
     const limit = 12;
     const offset = (page - 1) * limit;
 
-    if (!req.body.email)
-      return res.status(400).send({ message: "Correo electrónico faltante" });
 
     const query = `
       SELECT 
         l.*, l.nombre as title, media_array as path_media_folder
       FROM levantamientos l
-      inner join proyectos p on p.id = l.id_proyecto
-      INNER join proyectos_usuarios pu on pu.proyecto_id = l.id_proyecto
-      WHERE ((pu.correo='${req.body.email}' and pu.rol IN ('administrar', 'revisar')) and l.status = '${req.body.status}' and ${req.body.status == 'SIN EVALUAR' ? `(l.id_curador = '${req.body.email}' OR l.id_curador is null)` : `l.id_curador = '${req.body.email}'`})
-            or p.id_propietario = '${req.body.email}'
-      LIMIT  $1
-      OFFSET $2
+      WHERE l.status = $2 AND ${permisoRevision("l")}
+      LIMIT $3
+      OFFSET $4
     `;
 
     const countQuery = `
       SELECT COUNT(*) AS total
       FROM levantamientos l
-      inner join proyectos p on p.id = l.id_proyecto
-      inner join proyectos_usuarios pu on pu.proyecto_id = l.id_proyecto
-      WHERE ((pu.correo='${req.body.email}' and pu.rol IN ('administrar', 'revisar')) and l.status = '${req.body.status}' and ${req.body.status == 'SIN EVALUAR' ? `(l.id_curador = '${req.body.email}' OR l.id_curador is null)` : `l.id_curador = '${req.body.email}'`})
-            or p.id_propietario = '${req.body.email}'
+      WHERE l.status = $2 AND ${permisoRevision("l")}
     `;
 
     const [{ rows: levantamientos }, { rows: countRows }] = await Promise.all([
-      databasePool.query({ text: query, values: [limit, offset] }),
-      databasePool.query(countQuery)
+      databasePool.query({ text: query, values: [req.user.email, req.body.status ?? null, limit, offset] }),
+      databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
     ]);
 
     const total = parseInt(countRows[0].total, 12);
@@ -1315,15 +1306,15 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
     // if (!req.body.user_id)
     //   return res.status(400).send({ message: "ID faltante" });
     
-    values = [];
-    fields = [];
-    let index = 1;
+    const values = [req.user.email];
+    const fields = [];
+    let index = 2;
 
     values.push(req.body.status)
     fields.push(`status = $${index++}`)
 
     if(req.body.user_id){
-      values.push(req.body.user_id)
+      values.push(req.user.email)
       fields.push(`id_curador = $${index++}`)
 
       values.push(new Date())
@@ -1347,10 +1338,10 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
 
     values.push(req.params.id)
 
-    query = `
-      UPDATE public.levantamientos
+    const query = `
+      UPDATE public.levantamientos AS registro
       SET ${fields.join(", ")}
-      WHERE id = $${index}
+      WHERE registro.id = $${index} AND ${permisoRevision("registro")}
     `
     const updateSql = {
       text: query,
@@ -1358,7 +1349,10 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
     };
 
     // Ejecuta la consulta de actualizaci n
-    const { rows } = await databasePool.query(updateSql);
+    const { rowCount } = await databasePool.query(updateSql);
+    if (!rowCount) {
+      return res.status(404).send({ message: "Registro no disponible para revisión." });
+    }
 
     // Devuelve una respuesta con el estado de la operaci n
     return res.status(200).send({
@@ -1397,10 +1391,13 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
 levantamientosController.deleteLevantamiento = async (req, res) => {
   try {
     const deleteSql = {
-      text: "DELETE FROM public.levantamientos WHERE id = $1",
-      values: [req.params.id]
+      text: "DELETE FROM public.levantamientos WHERE id = $1 AND usuario_id = $2",
+      values: [req.params.id, req.user.email]
     };
-    const { rows } = await databasePool.query(deleteSql);
+    const { rowCount } = await databasePool.query(deleteSql);
+    if (!rowCount) {
+      return res.status(404).send({ message: "Aporte no disponible." });
+    }
     return res.status(200).send({
       status: "ok",
       message: "levantamiento eliminado"

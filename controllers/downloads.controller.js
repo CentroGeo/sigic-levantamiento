@@ -1,3 +1,4 @@
+const { permisoRevision } = require('../helpers/permisoRevision');
 const { databasePool } = require('../postgres.db');
 const moment = require('moment')
 const XLSX = require('xlsx');
@@ -86,20 +87,20 @@ downloadsController.listUserDownload = async (req, res) => {
 			SELECT
 				l.*
 			FROM public.descargas as l
-			WHERE l.usuario_id = '${req.body.email}' and l.status = '${req.body.status}'
-			LIMIT  $1
-			OFFSET $2
+			WHERE l.usuario_id = $1 and l.status = $2
+			LIMIT $3
+			OFFSET $4
 		`;
 
 		const countQuery = `
 			SELECT COUNT(*) AS total
 			FROM public.descargas as l
-			WHERE l.usuario_id = '${req.body.email}' and l.status = '${req.body.status}'
+			WHERE l.usuario_id = $1 and l.status = $2
 		`;
 
 		const [{ rows: downloads }, { rows: countRows }] = await Promise.all([
-			databasePool.query({ text: listQuery, values: [limit, offset] }),
-			databasePool.query(countQuery)
+			databasePool.query({ text: listQuery, values: [req.user.email, req.body.status ?? null, limit, offset] }),
+			databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
 		]);
 
 		const total = parseInt(countRows[0].total, 12);
@@ -690,33 +691,25 @@ downloadsController.listReviewer = async (req, res) => {
 		const limit = 12;
 		const offset = (page - 1) * limit;
 		
-		if (!req.body.email)
-			return res.status(400).send({ message: "Correo electrónico faltante" });
 	
 		const query = `
 			SELECT 
 				l.*
 			FROM public.descargas as l
-			inner join proyectos p on p.id = l.id_proyecto
-			inner join proyectos_usuarios pu on pu.proyecto_id = l.id_proyecto
-			WHERE ((pu.correo='${req.body.email}' and pu.rol IN ('administrar', 'revisar')) and l.status = '${req.body.status}' and ${req.body.status == 'SIN EVALUAR' ? `(l.id_curador = '${req.body.email}' OR l.id_curador is null)`: `l.id_curador = '${req.body.email}'`})
-					or p.id_propietario = '${req.body.email}'
-			LIMIT  $1
-			OFFSET $2
+      WHERE l.status = $2 AND ${permisoRevision("l")}
+			LIMIT $3
+			OFFSET $4
 		`
 
 		const countQuery = `
 			SELECT COUNT(*) AS total
 			FROM public.descargas as l
-			inner join proyectos p on p.id = l.id_proyecto
-			inner join proyectos_usuarios pu on pu.proyecto_id = l.id_proyecto
-			WHERE ((pu.correo='${req.body.email}' and pu.rol IN ('administrar', 'revisar')) and l.status = '${req.body.status}' and ${req.body.status == 'SIN EVALUAR' ? `(l.id_curador = '${req.body.email}' OR l.id_curador is null)`: `l.id_curador = '${req.body.email}'`})
-				  or p.id_propietario = '${req.body.email}'
+      WHERE l.status = $2 AND ${permisoRevision("l")}
 		`;
 
 		const [{ rows: descargas }, { rows: countRows }] = await Promise.all([
-			databasePool.query({ text: query, values: [limit, offset] }),
-			databasePool.query(countQuery)
+			databasePool.query({ text: query, values: [req.user.email, req.body.status ?? null, limit, offset] }),
+			databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
 		]);
 		
 		const total = parseInt(countRows[0].total, 12);
@@ -796,15 +789,15 @@ downloadsController.updateStatusReviewer = async (req, res) => {
 		// if (!req.body.user_id)
 		//   return res.status(400).send({ message: "ID faltante" });
 		
-		values = [];
-		fields = [];
-		let index = 1;
+		const values = [req.user.email];
+		const fields = [];
+		let index = 2;
 	
 		values.push(req.body.status)
 		fields.push(`status = $${index++}`)
 	
 		if(req.body.user_id){
-		  values.push(req.body.user_id)
+		  values.push(req.user.email)
 		  fields.push(`id_curador = $${index++}`)
 	
 		  values.push(new Date())
@@ -824,10 +817,10 @@ downloadsController.updateStatusReviewer = async (req, res) => {
 	
 		values.push(req.params.id)
 	
-		query = `
-		  UPDATE public.descargas
+		const query = `
+		  UPDATE public.descargas AS registro
 		  SET ${fields.join(", ")}
-		  WHERE id = $${index}
+		  WHERE registro.id = $${index} AND ${permisoRevision("registro")}
 		`
 		const updateSql = {
 		  text: query,
@@ -835,7 +828,10 @@ downloadsController.updateStatusReviewer = async (req, res) => {
 		};
 	
 		// Ejecuta la consulta de actualizaci n
-		const { rows } = await databasePool.query(updateSql);
+		const { rowCount } = await databasePool.query(updateSql);
+		if (!rowCount) {
+		  return res.status(404).send({ message: "Registro no disponible para revisión." });
+		}
 	
 		// Devuelve una respuesta con el estado de la operaci n
 		return res.status(200).send({

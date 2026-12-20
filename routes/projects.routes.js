@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { validarToken } = require('../middleware/auth');
 
 const projectsController = require('../controllers/projects.controller');
 const Authenticator = require("../helpers/Authenticator");
@@ -10,14 +11,14 @@ const filer = new Filer("proyectos", "imagen");
 
 //Apis para las vista de usuario 
 router.get('/public', projectsController.publicProjects);
-router.post('/own', projectsController.ownprojects);
-router.post('/shared', projectsController.sharedProjects);
+router.post('/own', validarToken, projectsController.ownprojects);
+router.post('/shared', validarToken, projectsController.sharedProjects);
 
 //Apis para creación, edición y desactivación de proyectos
 router.post('/create', filer.sigleUpload("image"), projectsController.createProject);
 router.put('/update/:id', filer.sigleUpload("image"), projectsController.updateProject);
-router.put('/deactivate/:id', projectsController.deactivateProject);
-router.post('/register/:id', projectsController.getRegisterProject);
+router.put('/deactivate/:id', validarToken, projectsController.deactivateProject);
+router.post('/register/:id', validarToken, projectsController.getRegisterProject);
 
 //Apis para compartir proyectos con otros usuarios
 router.post('/shared/:project/user/list', projectsController.sharedProjectsUserList);
