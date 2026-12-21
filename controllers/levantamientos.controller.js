@@ -1,3 +1,6 @@
+const { registrarFallo } = require('../helpers/registroOperativo');
+const { paginaValida, estadoValido, idValido } = require('../helpers/filtrosLevantamiento');
+const { permisoRevision } = require('../helpers/permisoRevision');
 const { databasePool } = require("../postgres.db");
 const wellknown = require("wellknown");
 
@@ -87,7 +90,7 @@ function normalizePage(value) {
 levantamientosController.exportContribution = async (req, res) => {
   try {
     const contributionId = Number(req.params.id);
-    const email = normalizeEmail(req.query.email);
+    const email = req.user.email;
     const format = normalizeContributionFormat(req.query.format);
 
     if (!Number.isInteger(contributionId) || contributionId <= 0)
@@ -135,9 +138,9 @@ levantamientosController.exportContribution = async (req, res) => {
     });
     return res.send(exported.data);
   } catch (error) {
-    console.error("Error al exportar aporte:", error);
+    registrarFallo(req, "exportar_aporte", error);
     return res.status(error.statusCode || 500).send({
-      message: error.message || "No fue posible exportar el aporte"
+      message: "No fue posible exportar el aporte"
     });
   }
 };
@@ -235,9 +238,6 @@ levantamientosController.exportContribution = async (req, res) => {
  */
 levantamientosController.create = async (req, res) => {
 
-  console.log("***********************");
-  console.log("crear levantamiento");
-  console.log(req.body);
   let sql_insert = "";
   let json_respuestas = null;
   let array_multimedia = [];
@@ -251,7 +251,6 @@ levantamientosController.create = async (req, res) => {
       in_situ = false;
     } else {
       //viene de app
-      console.log("viene de app");
       if (req.body.isFromGallery != null) {
         //si se mandó el id de proyecto (es opcional)
         isFromGallery = req.body.isFromGallery;
@@ -266,7 +265,6 @@ levantamientosController.create = async (req, res) => {
     let tiene_ficha = false;
 
     if (req.body.respuestas) {
-      console.log("hay respuestas");
       //itera sobre el objeto de respuestas
       Object.entries(req.body.respuestas).forEach(
         ([id_pregunta, respuesta]) => {
@@ -282,12 +280,10 @@ levantamientosController.create = async (req, res) => {
         }
       );
 
-      console.log(req.body.respuestas);
       json_respuestas = req.body.respuestas;
 
       tiene_ficha = true;
     } else {
-      console.log("no hay respuestas");
       tiene_ficha = false;
       json_respuestas = null;
     }
@@ -312,15 +308,10 @@ levantamientosController.create = async (req, res) => {
         if (queryResultMunicipio["rows"].length > 0) {
           estado = queryResultMunicipio.rows[0].entidad_nombre;
           municipio = queryResultMunicipio.rows[0].municipio_nombre;
-          console.log("estado: ", estado);
-          console.log("municipio: ", municipio);
-        } else {
-          console.log("no se encontró estado y municipio");
         }
       }
     } catch (error) {
-      console.log("Error tratando de consultar municipio");
-      console.log(error);
+      registrarFallo(req, 'procesar_aporte', error);
     }
 
     try {
@@ -337,25 +328,19 @@ levantamientosController.create = async (req, res) => {
       ) {
         if (queryResultLocalidad["rows"].length > 0) {
           localidad = queryResultLocalidad.rows[0].localidad_urbana_nombre;
-          console.log("localidad:", localidad);
-        } else {
-          console.log("No se encontró localidad");
         }
       }
     } catch (error) {
-      console.log("Error tratando de consultar localidad");
-      console.log(error);
+      registrarFallo(req, 'procesar_aporte', error);
     }
 
     //--correccion fecha de 12 hrs dsde mac y iOS
     let fecha_levantamiento = req.body.fecha_levantamiento;
-    //console.log(fecha_levantamiento<)
 
     if (
       req.body.fecha_levantamiento.includes("a.m.") ||
       req.body.fecha_levantamiento.includes("p.m.")
     ) {
-      console.log("formato de 12 horas!!!!! convertir a 24"); //puede venir de mac o iOS
       try {
         fecha_levantamiento = moment(
           req.body.fecha_levantamiento,
@@ -373,8 +358,7 @@ levantamientosController.create = async (req, res) => {
         }
 
       } catch (error) {
-        console.log("Error al converto fecha de 12 horas");
-        console.log(error);
+        registrarFallo(req, 'procesar_aporte', error);
         fecha_levantamiento = new Date();
       }
     }
@@ -389,7 +373,6 @@ levantamientosController.create = async (req, res) => {
       default_status = "NO REVISADO";
     }
 
-    console.log("REQ BODY", req.body)
     const { rows } = await databasePool.query({
       text: `INSERT INTO public.levantamientos(
                 usuario_id, 
@@ -474,7 +457,6 @@ levantamientosController.create = async (req, res) => {
     let levantamiento_id;
 
     if (rows[0]) {
-      console.log("se guardo");
       levantamiento_id = rows[0].id;
 
       return res.status(200).send({
@@ -484,12 +466,10 @@ levantamientosController.create = async (req, res) => {
       });
     }
   } catch (error) {
-    console.log("Hubo un error al guardar el levantamiento:");
-    console.log(error);
+    registrarFallo(req, 'procesar_aporte', error);
     return res.status(400).send({
       status: "Error",
-      message: error.message,
-      error: error
+      message: "No fue posible completar la operación del aporte.",
     });
   }
 };
@@ -585,17 +565,9 @@ levantamientosController.create = async (req, res) => {
  */
 levantamientosController.createLevantamiento = async (req, res) => {
 
-  console.log("***********************");
-  console.log("crear levantamiento");
-  console.log(req.body);
   let sql_insert = "";
   let json_respuestas = null;
-  const array_multimedia = (req.files || []).map((file) => ({
-    original_name: file.originalname,
-    file_name: file.filename,
-    mimetype: file.mimetype,
-    path: file.path.replace(/\\/g, "/")
-  }));
+  const adjuntos = (req.files || []).map(file => ({ fileName: file.path, mimeType: file.mimetype }));
   let isFromGallery = false; //por default
   let in_situ = true; //por default
 
@@ -607,7 +579,6 @@ levantamientosController.createLevantamiento = async (req, res) => {
     //   in_situ = false;
     // } else {
     //   //viene de app
-    //   console.log("viene de app");
     //   if (req.body.isFromGallery != null) {
     //     //si se mandó el id de proyecto (es opcional)
     //     isFromGallery = req.body.isFromGallery;
@@ -626,9 +597,11 @@ levantamientosController.createLevantamiento = async (req, res) => {
     let municipio = "";
     let localidad = "";
     let fecha_levantamiento = new Date();
-    let default_status = req.body.status || "NO REVISADO";
+    const default_status = req.body.status || "NO REVISADO";
+    if (!['NO REVISADO', 'SIN EVALUAR'].includes(default_status)) {
+      return res.status(400).send({ message: "El estado inicial del aporte no es válido." });
+    }
 
-    console.log("REQ BODY", req.body)
     const { rows } = await databasePool.query({
       text: `INSERT INTO public.levantamientos(
                 usuario_id, 
@@ -656,7 +629,7 @@ levantamientosController.createLevantamiento = async (req, res) => {
                 entidad_nombre, 
                 institucion_nombre
               )
-                VALUES(
+                SELECT
                   $1, 
                   $2, 
                   $3, 
@@ -681,10 +654,19 @@ levantamientosController.createLevantamiento = async (req, res) => {
                   $21, 
                   $22, 
                   $23
+                WHERE EXISTS (
+                  SELECT 1 FROM public.proyectos p
+                  WHERE p.id = $10 AND p.activo IS TRUE AND (
+                    p.es_privada IS FALSE OR p.id_propietario = $1 OR EXISTS (
+                      SELECT 1 FROM public.proyectos_usuarios pu
+                      WHERE pu.proyecto_id = p.id AND pu.correo = $1
+                        AND pu.rol IN ('administrar', 'aporta')
+                    )
+                  )
                 )
                 returning *`,
       values: [
-        req.body.id_usuario,
+        req.user.email,
         req.body.titulo,
         fecha_levantamiento,
         new Date(),
@@ -696,7 +678,7 @@ levantamientosController.createLevantamiento = async (req, res) => {
         req.body.id_proyecto,
         json_respuestas,
         req.body.datos_usuario,
-        JSON.stringify(array_multimedia),
+        JSON.stringify(adjuntos),
         req.body.ubicacion_sensible,
         estado,
         municipio,
@@ -713,7 +695,6 @@ levantamientosController.createLevantamiento = async (req, res) => {
     let levantamiento_id;
 
     if (rows[0]) {
-      console.log("se guardo");
       levantamiento_id = rows[0].id;
 
       return res.status(200).send({
@@ -722,30 +703,30 @@ levantamientosController.createLevantamiento = async (req, res) => {
         message: "Levantamiento guardado"
       });
     }
+    return res.status(404).send({ message: "Proyecto no disponible para aportar." });
   } catch (error) {
-    console.log("Hubo un error al guardar el levantamiento:");
-    console.log(error);
+    registrarFallo(req, 'procesar_aporte', error);
     return res.status(400).send({
       status: "Error",
-      message: error.message,
-      error: error
+      message: "No fue posible completar la operación del aporte.",
     });
   }
 };
 
 levantamientosController.updateLevantamiento = async (req, res) => {
   try {
-    if (!req.body.id_usuario) {
-      return res.status(400).send({ message: "Correo electrónico faltante" });
+    if (!idValido(req.params.id) || !idValido(req.body.id_proyecto)
+      || !['NO REVISADO', 'SIN EVALUAR'].includes(req.body.status)) {
+      return res.status(400).send({ message: "Datos de edición no válidos." });
     }
 
     const { rows: existentes } = await databasePool.query({
       text: `
         SELECT media_array
         FROM public.levantamientos
-        WHERE id = $1 AND usuario_id = $2
+        WHERE id = $1 AND usuario_id = $2 AND id_proyecto = $3
       `,
-      values: [req.params.id, req.body.id_usuario]
+      values: [req.params.id, req.user.email, req.body.id_proyecto]
     });
 
     if (!existentes.length) {
@@ -755,12 +736,7 @@ levantamientosController.updateLevantamiento = async (req, res) => {
     const mediaExistente = Array.isArray(existentes[0].media_array)
       ? existentes[0].media_array
       : JSON.parse(existentes[0].media_array || "[]");
-    const mediaNueva = (req.files || []).map((file) => ({
-      original_name: file.originalname,
-      file_name: file.filename,
-      mimetype: file.mimetype,
-      path: file.path.replace(/\\/g, "/")
-    }));
+    const mediaNueva = (req.files || []).map(file => ({ fileName: file.path, mimeType: file.mimetype }));
 
     const { rows } = await databasePool.query({
       text: `
@@ -777,7 +753,8 @@ levantamientosController.updateLevantamiento = async (req, res) => {
             ubicacion_sensible = $9,
             ocultar_ficha = $10,
             status = $11
-        WHERE id = $12 AND usuario_id = $13
+        WHERE id = $12 AND usuario_id = $13 AND id_proyecto = $5
+          AND status IN ('NO REVISADO', 'SIN EVALUAR', 'RECHAZADO')
         RETURNING *
       `,
       values: [
@@ -793,9 +770,11 @@ levantamientosController.updateLevantamiento = async (req, res) => {
         req.body.ocultar_ficha,
         req.body.status,
         req.params.id,
-        req.body.id_usuario
+        req.user.email
       ]
     });
+
+    if (!rows.length) return res.status(404).send({ message: "Aporte no disponible para edición." });
 
     return res.status(200).send({
       status: "ok",
@@ -803,9 +782,10 @@ levantamientosController.updateLevantamiento = async (req, res) => {
       levantamiento: rows[0]
     });
   } catch (error) {
+    registrarFallo(req, "guardar_aporte", error);
     return res.status(400).send({
       status: "Error",
-      message: error.message
+      message: "No fue posible actualizar el aporte."
     });
   }
 };
@@ -878,8 +858,6 @@ levantamientosController.getRegister = async (req, res) => {
 
     let respuestas = [];
 
-    console.log(rows);
-    console.log(rows.length);
     if (rows.length > 0) {
       // Convierte la ficha del proyecto en un array de objetos
       Object.entries(rows[0]["ficha_proyecto"]).forEach(([key, value]) => {
@@ -896,8 +874,8 @@ levantamientosController.getRegister = async (req, res) => {
       levantamientos: exist.rows[0].levantamientos ? true : false
     });
   } catch (error) {
-    console.log(error);
-    return res.status(400).send({ message: error.message });
+    registrarFallo(req, 'procesar_aporte', error);
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 };
 
@@ -959,21 +937,18 @@ levantamientosController.getRegisterV2 = async (req, res) => {
             l.insitu, 
             l.ocultar_ficha
 				   FROM levantamientos l 
-				   WHERE id = $1 and respuestas_ficha is not null
+				   WHERE l.id = $2 AND (l.usuario_id = $1 OR ${permisoRevision("l")}) AND respuestas_ficha IS NOT NULL
 					`,
-      values: [req.body.id_levantamiento]
+      values: [req.user.email, req.body.id_levantamiento]
     });
 
     let respuestas = [];
 
-    console.log(rows);
-    console.log(rows.length);
     if (rows.length > 0) {
       Object.entries(rows[0]["respuestas_ficha"]).forEach(([key, value]) => {
         respuestas.push(value);
       });
 
-    } else {
     }
 
     return res.status(200).send({
@@ -998,8 +973,8 @@ levantamientosController.getRegisterV2 = async (req, res) => {
       insitu: rows.length > 0 ? rows[0].insitu : null
     });
   } catch (error) {
-    console.log(error);
-    return res.status(400).send({ message: error.message });
+    registrarFallo(req, 'procesar_aporte', error);
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 };
 
@@ -1068,34 +1043,36 @@ levantamientosController.getRegisterV2 = async (req, res) => {
  */
 levantamientosController.listUser = async (req, res) => {
   try {
-    const page = parseInt(req.query.page, 12) || 1;
+    if (!estadoValido(req.body?.status, 'aporte')) {
+      return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+    }
+    const page = paginaValida(req.query.page);
+    if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
     const limit = 12;
     const offset = (page - 1) * limit;
 
-    if (!req.body.email)
-      return res.status(400).send({ message: "Correo electr nico faltante" });
 
     let query = `
       SELECT 
         l.*, l.nombre as title, media_array as path_media_folder
       FROM levantamientos l
-      WHERE l.usuario_id = '${req.body.email}' and l.status = '${req.body.status}'
-      LIMIT  $1
-      OFFSET $2
+      WHERE l.usuario_id = $1 and l.status = $2
+      LIMIT $3
+      OFFSET $4
     `;
 
     const countQuery = `
       SELECT COUNT(*) AS total
       FROM levantamientos l
-      WHERE l.usuario_id = '${req.body.email}' and l.status = '${req.body.status}'
+      WHERE l.usuario_id = $1 and l.status = $2
     `;
 
     const [{ rows: levantamientos }, { rows: countRows }] = await Promise.all([
-      databasePool.query({ text: query, values: [limit, offset] }),
-      databasePool.query(countQuery)
+      databasePool.query({ text: query, values: [req.user.email, req.body.status ?? null, limit, offset] }),
+      databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
     ]);
 
-    const total = Number.parseInt(countRows[0].total, 10);
+    const total = Number(countRows[0].total);
     const totalPages = Math.ceil(total / limit)
 
     return res.status(200).send({
@@ -1109,11 +1086,10 @@ levantamientosController.listUser = async (req, res) => {
     });
 
   } catch (error) {
-    console.log(error);
+    registrarFallo(req, 'procesar_aporte', error);
     return res.status(400).send({
       status: "Error",
-      error: error,
-      message: error.message
+      message: "No fue posible completar la operación del aporte."
     });
   }
 };
@@ -1164,22 +1140,23 @@ levantamientosController.listUser = async (req, res) => {
  *         description: Identificador faltante o no válido.
  */
 levantamientosController.listChat = async (req, res) => {
-  const contributionId = Number(req.body.id);
-  if (!Number.isInteger(contributionId) || contributionId <= 0)
-    return res.status(400).send({ message: "ID de aporte inválido" });
+  if (!idValido(req.body?.id)) return res.status(400).send({ message: 'Identificador no válido.' });
 
   await databasePool
     .query({
       text: `
-        SELECT l.*
-        FROM public.levantamientos_mensajes AS l
-        WHERE levantamiento_id = $1
-        ORDER BY fecha_hora ASC
-      `,
-      values: [contributionId]
+			SELECT l.*
+      FROM public.levantamientos_mensajes as l
+			where levantamiento_id = $1
+			order by fecha_hora asc
+		`,
+      values: [req.body.id]
     })
-    .then(result => res.status(200).json(result.rows))
-    .catch(error => res.status(400).send(error));
+    .then(result => res.status(201).json(result.rows))
+    .catch(error => {
+      registrarFallo(req, 'consultar_mensajes', error);
+      return res.status(400).send({ message: 'No fue posible consultar los mensajes.' });
+    });
 };
 
 
@@ -1281,8 +1258,8 @@ levantamientosController.chatReviewer = async (req, res) => {
       message: "levantamiento actualizado"
     });
   } catch (error) {
-    console.log(error);
-    return res.status(400).send({ message: error.message });
+    registrarFallo(req, 'procesar_aporte', error);
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 }
 
@@ -1372,8 +1349,8 @@ levantamientosController.chatCreator = async (req, res) => {
       message: "levantamiento actualizado"
     });
   } catch (error) {
-    console.log(error);
-    return res.status(400).send({ message: error.message });
+    registrarFallo(req, 'procesar_aporte', error);
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 }
 
@@ -1451,16 +1428,14 @@ levantamientosController.chatCreator = async (req, res) => {
  */
 levantamientosController.listReviewer = async (req, res) => {
   try {
-    const page = normalizePage(req.query.page);
-    const limit = REVIEW_PAGE_SIZE;
+    if (!estadoValido(req.body?.status, 'aporte')) {
+      return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+    }
+    const page = paginaValida(req.query.page);
+    if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
+    const limit = 12;
     const offset = (page - 1) * limit;
-    const email = normalizeEmail(req.body.email);
-    const status = String(req.body.status || "").trim();
 
-    if (!email)
-      return res.status(400).send({ message: "Correo electrónico faltante" });
-    if (!REVIEW_STATUSES.has(status))
-      return res.status(400).send({ message: "Estado de aporte inválido" });
 
     // La revisión se concede por proyecto; ser autor de un aporte no otorga permisos
     // administrativos y tampoco permite autoaprobarlo.
@@ -1468,19 +1443,7 @@ levantamientosController.listReviewer = async (req, res) => {
       SELECT 
         l.*, l.nombre as title, media_array as path_media_folder
       FROM levantamientos l
-      INNER JOIN proyectos p ON p.id = l.id_proyecto
-      WHERE l.status = $2
-        AND l.usuario_id <> $1
-        AND (
-          p.id_propietario = $1
-          OR EXISTS (
-            SELECT 1
-            FROM proyectos_usuarios pu
-            WHERE pu.proyecto_id = l.id_proyecto
-              AND pu.correo = $1
-              AND pu.rol IN ('administrar', 'revisar')
-          )
-        )
+      WHERE l.status = $2 AND l.usuario_id <> $1 AND (${permisoRevision("l")} OR ${permisoRevision("l", "NO REVISADO")})
       ORDER BY l.fecha_guardado DESC, l.id DESC
       LIMIT $3
       OFFSET $4
@@ -1489,27 +1452,15 @@ levantamientosController.listReviewer = async (req, res) => {
     const countQuery = `
       SELECT COUNT(*) AS total
       FROM levantamientos l
-      INNER JOIN proyectos p ON p.id = l.id_proyecto
-      WHERE l.status = $2
-        AND l.usuario_id <> $1
-        AND (
-          p.id_propietario = $1
-          OR EXISTS (
-            SELECT 1
-            FROM proyectos_usuarios pu
-            WHERE pu.proyecto_id = l.id_proyecto
-              AND pu.correo = $1
-              AND pu.rol IN ('administrar', 'revisar')
-          )
-        )
+      WHERE l.status = $2 AND l.usuario_id <> $1 AND (${permisoRevision("l")} OR ${permisoRevision("l", "NO REVISADO")})
     `;
 
     const [{ rows: levantamientos }, { rows: countRows }] = await Promise.all([
-      databasePool.query({ text: query, values: [email, status, limit, offset] }),
-      databasePool.query({ text: countQuery, values: [email, status] })
+      databasePool.query({ text: query, values: [req.user.email, req.body.status ?? null, limit, offset] }),
+      databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
     ]);
 
-    const total = Number.parseInt(countRows[0].total, 10);
+    const total = Number(countRows[0].total);
     const totalPages = Math.ceil(total / limit)
 
     return res.status(200).send({
@@ -1523,11 +1474,10 @@ levantamientosController.listReviewer = async (req, res) => {
     });
 
   } catch (error) {
-    console.log(error);
+    registrarFallo(req, 'procesar_aporte', error);
     return res.status(400).send({
       status: "Error",
-      error: error,
-      message: error.message
+      message: "No fue posible completar la operación del aporte."
     });
   }
 };
@@ -1595,7 +1545,7 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
   try {
     if (!req.body.status)
       return res.status(400).send({ message: "Estado faltante" });
-    const reviewerEmail = normalizeEmail(req.body.user_id || req.body.curador_id);
+    const reviewerEmail = req.user.email;
     const contributionId = Number(req.params.id);
 
     if (!reviewerEmail)
@@ -1613,37 +1563,9 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
     if (report.length > 400)
       return res.status(400).send({ message: "La justificación no puede superar 400 caracteres" });
 
-    // Repite la autorización en escritura; el filtro del listado no es una barrera de seguridad.
-    const { rows: authorizedRows } = await databasePool.query({
-      text: `
-        SELECT l.id
-        FROM public.levantamientos l
-        INNER JOIN public.proyectos p ON p.id = l.id_proyecto
-        WHERE l.id = $1
-          AND l.usuario_id <> $2
-          AND (
-            p.id_propietario = $2
-            OR EXISTS (
-              SELECT 1
-              FROM public.proyectos_usuarios pu
-              WHERE pu.proyecto_id = l.id_proyecto
-                AND pu.correo = $2
-                AND pu.rol IN ('administrar', 'revisar')
-            )
-          )
-        LIMIT 1
-      `,
-      values: [contributionId, reviewerEmail]
-    });
-
-    if (!authorizedRows.length)
-      return res.status(403).send({
-        message: "No tienes permiso para revisar este aporte o es un aporte propio"
-      });
-
-    const values = [];
+    const values = [reviewerEmail];
     const fields = [];
-    let index = 1;
+    let index = 2;
 
     values.push(req.body.status)
     fields.push(`status = $${index++}`)
@@ -1666,44 +1588,34 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
       fields.push(`respuestas_ficha = $${index++}`)
     }
 
-    if(req.body.es_notificado){
+    if (req.body.es_notificado !== undefined) {
       values.push(req.body.es_notificado)
       fields.push(`es_notificado = $${index++}`)
     }
 
-    // Eliminar imágenes seleccionadas (images_delete)
-    if (req.body.images_delete && Array.isArray(req.body.images_delete)) {
-      const projectId = req.body.id_proyecto;
-      const subfolder = projectId ? projectId : "images";
-      const basePath = `./uploads/levantamientos/${subfolder}/`;
 
-      req.body.images_delete.forEach(imageName => {
-        const imagePath = path.join(basePath, imageName);
-        try {
-          if (fs.existsSync(imagePath)) {
-            fs.unlinkSync(imagePath);
-            console.log(`Archivo eliminado: ${imagePath}`);
-          }
-        } catch (err) {
-          console.error(`Error al eliminar imagen ${imagePath}:`, err);
-        }
-      });
+    const removidos = Array.isArray(req.body.images_delete)
+      ? req.body.images_delete.filter(nombre => typeof nombre === 'string')
+      : [];
+    const nuevos = (req.files || []).map(file => ({ fileName: file.path, mimeType: file.mimetype }));
+    if (removidos.length || nuevos.length) {
+      const removidosIndex = index++;
+      const nuevosIndex = index++;
+      values.push(removidos, JSON.stringify(nuevos));
+      fields.push(`media_array = ((SELECT COALESCE(jsonb_agg(item ORDER BY posicion), '[]'::jsonb)
+        FROM jsonb_array_elements(COALESCE(NULLIF(NULLIF(registro.media_array, ''), 'null'), '[]')::jsonb)
+          WITH ORDINALITY AS medios(item, posicion)
+        WHERE NOT COALESCE(
+          COALESCE(item->>'file_name', regexp_replace(COALESCE(item->>'fileName', item->>'path'), '^.*/', ''))
+            = ANY($${removidosIndex}::text[]), false
+        )) || $${nuevosIndex}::jsonb)::text`);
     }
 
-    let whereClause = `WHERE id = $${index++}`;
+    const whereClause = `WHERE registro.id = $${index++} AND registro.usuario_id <> $1 AND (${permisoRevision("registro")} OR ${permisoRevision("registro", "NO REVISADO")})`;
     values.push(contributionId);
 
-    // Si hay respuestas, forzar validación por usuario_id
-    if (req.body.respuestas) {
-      if (!req.body.user_id) {
-        return res.status(400).send({ message: "ID de usuario faltante para actualizar respuestas" });
-      }
-      whereClause += ` AND usuario_id = $${index++}`;
-      values.push(req.body.user_id);
-    }
-
     let query = `
-      UPDATE public.levantamientos
+      UPDATE public.levantamientos AS registro
       SET ${fields.join(", ")}
       ${whereClause}
       RETURNING id
@@ -1742,10 +1654,10 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
     };
 
     // Ejecuta la consulta de actualizaci n
-    const { rows } = await databasePool.query(updateSql);
-
-    if (!rows.length)
-      return res.status(404).send({ message: "Aporte no encontrado" });
+    const { rowCount } = await databasePool.query(updateSql);
+    if (!rowCount) {
+      return res.status(404).send({ message: "Registro no disponible para revisión." });
+    }
 
     // Devuelve una respuesta con el estado de la operaci n
     return res.status(200).send({
@@ -1754,7 +1666,7 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
     });
   } catch (error) {
     // Devuelve una respuesta con el mensaje de error
-    return res.status(400).send({ message: error.message });
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 };
 
@@ -1784,7 +1696,7 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
 levantamientosController.deleteLevantamiento = async (req, res) => {
   try {
     const contributionId = Number(req.params.id);
-    const reviewerEmail = normalizeEmail(req.body?.user_id);
+    const reviewerEmail = req.user.email;
     const report = String(req.body?.report || "").trim();
 
     if (!Number.isInteger(contributionId) || contributionId <= 0)
@@ -1792,7 +1704,7 @@ levantamientosController.deleteLevantamiento = async (req, res) => {
 
     // Cuando elimina una persona revisora, conserva el motivo como último evento
     // del historial y vuelve a comprobar sus permisos sobre el proyecto.
-    if (reviewerEmail || report) {
+    if (report) {
       if (!reviewerEmail)
         return res.status(400).send({ message: "Correo electrónico del revisor faltante" });
       if (!report)
@@ -1851,16 +1763,19 @@ levantamientosController.deleteLevantamiento = async (req, res) => {
     }
 
     const deleteSql = {
-      text: "DELETE FROM public.levantamientos WHERE id = $1",
-      values: [contributionId]
+      text: "DELETE FROM public.levantamientos WHERE id = $1 AND usuario_id = $2",
+      values: [req.params.id, req.user.email]
     };
-    const { rows } = await databasePool.query(deleteSql);
+    const { rowCount } = await databasePool.query(deleteSql);
+    if (!rowCount) {
+      return res.status(404).send({ message: "Aporte no disponible." });
+    }
     return res.status(200).send({
       status: "ok",
       message: "levantamiento eliminado"
     });
   } catch (error) {
-    return res.status(400).send({ message: error.message });
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 }
 module.exports = levantamientosController;

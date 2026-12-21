@@ -1,9 +1,14 @@
+const { registrarFallo } = require('../helpers/registroOperativo');
+const { paginaValida, estadoValido } = require('../helpers/filtrosLevantamiento');
+const { nuevaRutaExportacion, resolverExportacion } = require('../helpers/archivosExportacion');
+const { permisoRevision } = require('../helpers/permisoRevision');
 const { databasePool } = require('../postgres.db');
 const moment = require('moment')
 const XLSX = require('xlsx');
 const fs = require('fs');
 const path = require('path');
 const JSZip = require('jszip');
+const { pipeline } = require('node:stream/promises');
 const { generateDownload, normalizeFormat } = require('../services/download-generator');
 
 const downloadsController = {};
@@ -128,17 +133,13 @@ async function findDownloadFile(storedPath) {
  */
 downloadsController.listUserDownload = async (req, res) => {
 	try {
-		const email = String(req.body.email || '').trim();
-		const status = String(req.body.status || '').trim();
-		if (!email) {
-			return res.status(400).send({ message: "Correo electrónico faltante" });
+		// Obtiene la lista de descargas de un usuario
+		if (!estadoValido(req.body?.status, 'descarga')) {
+		  return res.status(400).send({ message: 'El estado del filtro no es válido.' });
 		}
-		if (!DOWNLOAD_STATUSES.has(status)) {
-			return res.status(400).send({ message: "Estado de descarga inválido" });
-		}
-
-		const page = normalizePage(req.query.page);
-		const limit = DOWNLOAD_PAGE_SIZE;
+		const page = paginaValida(req.query.page);
+		if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
+		const limit = 12;
 		const offset = (page - 1) * limit;
 
 		const listQuery = `
@@ -154,21 +155,15 @@ downloadsController.listUserDownload = async (req, res) => {
 		const countQuery = `
 			SELECT COUNT(*) AS total
 			FROM public.descargas as l
-			WHERE l.usuario_id = $1 AND l.status = $2
+			WHERE l.usuario_id = $1 and l.status = $2
 		`;
 
 		const [{ rows: downloads }, { rows: countRows }] = await Promise.all([
-			databasePool.query({
-				text: listQuery,
-				values: [email, status, limit, offset],
-			}),
-			databasePool.query({
-				text: countQuery,
-				values: [email, status],
-			})
+			databasePool.query({ text: listQuery, values: [req.user.email, req.body.status ?? null, limit, offset] }),
+			databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
 		]);
 
-		const total = Number.parseInt(countRows[0].total, 10);
+		const total = Number(countRows[0].total);
 		const totalPages = Math.ceil(total / limit);
 
 		return res.status(200).send({
@@ -182,8 +177,8 @@ downloadsController.listUserDownload = async (req, res) => {
 		});
 	} catch (error) {
 		// En caso de error, devuelve un mensaje de error
-		console.log(error);
-		return res.status(400).send({ message: error.message });
+		registrarFallo(req, 'procesar_descarga', error);
+		return res.status(400).send({ message: "No fue posible completar la operación de descarga." });
 	}
 }
 
@@ -234,10 +229,6 @@ downloadsController.listUserDownload = async (req, res) => {
  */
 downloadsController.removeUserDownload = async (req, res) => {
 	try {
-		if (!req.body.email) {
-			return res.status(400).send({ message: "Correo electrónico faltante" });
-		}
-
 		// Elimina la descarga de la base de datos
 		const { rows } = await databasePool.query({
 			text: `
@@ -247,19 +238,18 @@ downloadsController.removeUserDownload = async (req, res) => {
 					AND status = 'NO REVISADO'
 				RETURNING id, file_path
 			`,
-			values: [req.params.id, req.body.email],
+			values: [req.params.id, req.user.email],
 		});
 
 		if (!rows.length) {
 			return res.status(404).send({ message: "Solicitud pendiente no encontrada" });
 		}
 
-		if (rows[0].file_path) {
-			for (const filePath of downloadFileCandidates(rows[0].file_path)) {
-				fs.promises.unlink(filePath).catch((error) => {
-					if (error.code !== 'ENOENT') console.error(error);
-				});
-			}
+		try {
+			const file = await resolverExportacion(rows[0].file_path);
+			if (file) await fs.promises.unlink(file);
+		} catch (error) {
+			registrarFallo(req, 'limpiar_exportacion', error);
 		}
 
 		// Retorna un mensaje de descarga removido
@@ -268,7 +258,7 @@ downloadsController.removeUserDownload = async (req, res) => {
 		});
 	} catch (error) {
 		// En caso de error, devuelve un mensaje de error
-		return res.status(400).send({ message: error.message });
+		return res.status(400).send({ message: "No fue posible completar la operación de descarga." });
 	}
 }
 
@@ -381,15 +371,13 @@ downloadsController.downloadUserFile = async (req, res) => {
  * 
  */
 downloadsController.userDownloadRegisters = async (req, res) => {
-	console.log("exportLevantamientos")
+	let filepath;
 	try {
-		console.log(req.body)
 
 		let arrIDLevantamiento = []
-		let idUsuario, nombreArchivo, descripcionArchivo = null
+		const idUsuario = req.user.email;
+		let nombreArchivo, descripcionArchivo = null
 		let statusLev = "NO REVISADO"
-		let filepath = ""
-		let filepathIncomplete = ""
 
 		let fechaLevantamiento = null
 		let info = {}
@@ -399,29 +387,17 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 		let fileNameXLSXToCreate = null
 		let fileNameXLSXIncomplete = null
 		let mediaArr = {}
-		let rows = null
 		let result = null
-		let downloadsDir = "./downloads"
 
 		if (req.body.idLevantamiento != undefined)
 			arrIDLevantamiento = req.body.idLevantamiento
-		if (req.body.userIDRequester != undefined)
-			idUsuario = req.body.userIDRequester
 		if (req.body.nameFileToExport != undefined)
 			nombreArchivo = req.body.nameFileToExport
 		if (req.body.descriptionFileToExport != undefined)
 			descripcionArchivo = req.body.descriptionFileToExport
 
 
-		fs.exists(downloadsDir, exist => {   //revisa si existe el directorio "downloads", si no, lo crea
-			if (!exist) {
-				return fs.mkdir(downloadsDir, { recursive: true }, error => console.log("e"))
-			}
-			// return cb(null, downloadsDir)
-		})
-
-		filepathIncomplete = (nombreArchivo + "_" + new Date().toLocaleString('es-MX', { timezone: 'America/Mexico_City' })).replace(/[&\/\\#, +()$~%.'":*?<>{}]/g, '_');
-		filepath = "./downloads/" + filepathIncomplete + ".zip"
+		filepath = await nuevaRutaExportacion();
 
 		let query2 = `
 		SELECT t1.id_proyecto, t1.nombre_proyecto, to_json(array_agg(row_to_json(t1))) as levantamientos
@@ -430,17 +406,19 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 				FROM levantamientos l 
 				left join proyectos AS proys ON l.id_proyecto = proys.id
 				WHERE l.status = 'APROBADO'	
-				and l.id = ${req.body.idLevantamiento}
+				AND l.id = $2 AND (l.usuario_id = $1 OR ${permisoRevision("l", "NO REVISADO")})
 			) as t1
 		group by t1.id_proyecto, t1.nombre_proyecto`;
 		//AND l.id IN (${arrIDLevantamiento})
 		const rows2 = await databasePool.query({
-			text: query2
+			text: query2,
+			values: [idUsuario, arrIDLevantamiento]
 		});
 
 		const zip = new JSZip();
 
 		result = rows2.rows
+		if (!result.length) return res.status(404).send({ message: "Aporte no disponible para exportar." });
 
 		result.forEach(projects => {
 			arrLevantamientosToExport = []
@@ -547,7 +525,6 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 								})
 							}
 							else { //la subpregunta no es array, es objeto (versión antigua)
-								console.log("es objeto")
 								if (pregunta["respuesta"]["subpregunta"]["tipo"] == 'ABIERTA') {
 									texto_respuestas += pregunta["respuesta"]["subpregunta"]["id_pregunta"] + ".- " + pregunta["respuesta"]["subpregunta"]["texto"] + ". R=" + pregunta["respuesta"]["subpregunta"]["respuesta"] + "\n";
 									info[pregunta["respuesta"]["subpregunta"]["id_pregunta"] + ".- " + pregunta["respuesta"]["subpregunta"]["texto"]] = pregunta["respuesta"]["subpregunta"]["respuesta"]
@@ -656,7 +633,6 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 								})
 							}
 							else { //la subpregunta no es array, es objeto (versión antigua)
-								console.log("es objeto")
 
 								if (pregunta["respuesta"]["subpregunta"]["tipo"] == 'ABIERTA') {
 									texto_respuestas += pregunta["respuesta"]["subpregunta"]["id_pregunta"] + ".- " + pregunta["respuesta"]["subpregunta"]["texto"] + ". R=" + pregunta["respuesta"]["subpregunta"]["respuesta"] + "\n";
@@ -711,45 +687,35 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 					let imageData = fs.readFileSync(image)
 					img.file(fileImage, imageData);
 				} catch (error) {
-					console.log("fileImage " + image + " no encontado, ignorando.")
-					//console.log(error)
+					registrarFallo(req, 'leer_evidencia_exportacion', error);
 				}
 			}
 		})
 
-		const nombreArchivoZIP = filepath
 
-		zip.generateNodeStream({ type: 'nodebuffer', streamFiles: true })
-			.pipe(fs.createWriteStream(nombreArchivoZIP))
-			.on('finish', async function () {
-				console.log("zip generado!!!!")
-
-				let query = `
-					INSERT INTO public.descargas(nombre_descarga, descripcion, usuario_id, fecha_solicitud, file_path, status)
-					VALUES($1, $2, $3, $4, $5, $6)
-					returning *;
-				`;
-
-				({ rows } = await databasePool.query({
-					text: query,
-					values: [
-						nombreArchivo,
-						descripcionArchivo,
-						idUsuario,
-						new Date(),
-						filepath,
-						statusLev
-					]
-				}).then(result => res.status(201).json(result.rows)))
-
-			})
-
+		await pipeline(
+			zip.generateNodeStream({ type: 'nodebuffer', streamFiles: true }),
+			fs.createWriteStream(filepath)
+		);
+		const query = `
+			INSERT INTO public.descargas(nombre_descarga, descripcion, usuario_id, fecha_solicitud, file_path, status)
+			VALUES($1, $2, $3, $4, $5, $6)
+			returning *;
+		`;
+		const { rows: creadas } = await databasePool.query({
+			text: query,
+			values: [nombreArchivo, descripcionArchivo, idUsuario, new Date(), filepath, statusLev],
+		});
+		return res.status(201).json(creadas);
 
 	} catch (error) {
-		console.log(error)
+		if (filepath) {
+			await fs.promises.rm(filepath, { force: true })
+				.catch(fallo => registrarFallo(req, 'limpiar_exportacion', fallo));
+		}
+		registrarFallo(req, 'procesar_descarga', error);
 		return res.status(400).send({
-			message: error.message,
-			error: error,
+			message: "No fue posible completar la operación de descarga.",
 			status: 'Error'
 		});
 	}
@@ -842,40 +808,21 @@ downloadsController.userDownloadRegisters = async (req, res) => {
  */
 downloadsController.listReviewer = async (req, res) => {
 	try {
-		const page = normalizePage(req.query.page);
-		const limit = DOWNLOAD_PAGE_SIZE;
+		if (!estadoValido(req.body?.status, 'descarga')) {
+		  return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+		}
+		const page = paginaValida(req.query.page);
+		if (page === null) return res.status(400).send({ message: 'La página debe ser un entero positivo válido.' });
+		const limit = 12;
 		const offset = (page - 1) * limit;
-		const email = String(req.body.email || '').trim();
-		const status = String(req.body.status || '').trim();
 
-		if (!email)
-			return res.status(400).send({ message: "Correo electrónico faltante" });
-		if (!DOWNLOAD_STATUSES.has(status))
-			return res.status(400).send({ message: "Estado de descarga inválido" });
 
-		const reviewerFilter = status === 'NO REVISADO'
-			? '(l.id_curador = $1 OR l.id_curador IS NULL)'
-			: 'l.id_curador = $1';
-		const accessFilter = `
-			l.status = $2 AND (
-				p.id_propietario = $1 OR (
-					EXISTS (
-						SELECT 1
-						FROM proyectos_usuarios pu
-						WHERE pu.proyecto_id = l.id_proyecto
-							AND pu.correo = $1
-							AND pu.rol IN ('administrar', 'revisar')
-					) AND ${reviewerFilter}
-				)
-			)
-		`;
 		const query = `
 			SELECT 
 				l.*
 			FROM public.descargas as l
-			INNER JOIN proyectos p ON p.id = l.id_proyecto
-			WHERE ${accessFilter}
-			ORDER BY l.fecha_solicitud ASC
+      WHERE l.status = $2 AND ${permisoRevision("l", "NO REVISADO")}
+      ORDER BY l.fecha_solicitud ASC
 			LIMIT $3
 			OFFSET $4
 		`
@@ -883,22 +830,15 @@ downloadsController.listReviewer = async (req, res) => {
 		const countQuery = `
 			SELECT COUNT(*) AS total
 			FROM public.descargas as l
-			INNER JOIN proyectos p ON p.id = l.id_proyecto
-			WHERE ${accessFilter}
+      WHERE l.status = $2 AND ${permisoRevision("l", "NO REVISADO")}
 		`;
 
 		const [{ rows: descargas }, { rows: countRows }] = await Promise.all([
-			databasePool.query({
-				text: query,
-				values: [email, status, limit, offset]
-			}),
-			databasePool.query({
-				text: countQuery,
-				values: [email, status]
-			})
+			databasePool.query({ text: query, values: [req.user.email, req.body.status ?? null, limit, offset] }),
+			databasePool.query({ text: countQuery, values: [req.user.email, req.body.status ?? null] })
 		]);
 		
-		const total = Number.parseInt(countRows[0].total, 10);
+		const total = Number(countRows[0].total);
 		const totalPages = Math.ceil(total / limit)
 	  
 		return res.status(200).send({
@@ -914,8 +854,7 @@ downloadsController.listReviewer = async (req, res) => {
 	} catch (error) {
 		return res.status(400).send({
 			status: "Error",
-			error: error,
-			message: error.message
+			message: "No fue posible completar la operación de descarga."
 		});
 	}
 }
@@ -980,27 +919,20 @@ downloadsController.updateStatusReviewer = async (req, res) => {
 		if (!new Set(["APROBADO", "RECHAZADO"]).has(req.body.status)) {
 			return res.status(400).send({ message: "Estado de descarga inválido" });
 		}
-		if (!req.body.user_id) {
-			return res.status(400).send({ message: "ID faltante" });
-		}
 		if (req.body.status === "RECHAZADO" && !req.body.report) {
 			return res.status(400).send({ message: "Reporte faltante" });
 		}
 
-		const values = [];
+		const values = [req.user.email];
 		const fields = [];
-		let index = 1;
+		let index = 2;
 	
 		values.push(req.body.status)
 		fields.push(`status = $${index++}`)
 	
-		if(req.body.user_id){
-		  values.push(req.body.user_id)
-		  fields.push(`id_curador = $${index++}`)
-	
-		  values.push(new Date())
-		  fields.push(`fecha_aceptacion = $${index++}`)
-		}
+		fields.push('id_curador = $1');
+		values.push(new Date());
+		fields.push(`fecha_aceptacion = $${index++}`);
 	
 		if(req.body.report){
 		  values.push(req.body.report)
@@ -1014,31 +946,14 @@ downloadsController.updateStatusReviewer = async (req, res) => {
 		}
 	
 		values.push(req.params.id)
-		const downloadIdIndex = index++;
-		values.push(req.body.user_id)
-		const reviewerIndex = index;
-	
+		const downloadIdIndex = index;
+
 		const query = `
-		  UPDATE public.descargas
+		  UPDATE public.descargas AS registro
 		  SET ${fields.join(", ")}
-		  WHERE id = $${downloadIdIndex}
-			AND status = 'NO REVISADO'
-			AND EXISTS (
-				SELECT 1
-				FROM public.proyectos p
-				WHERE p.id = descargas.id_proyecto
-					AND (
-						p.id_propietario = $${reviewerIndex}
-						OR EXISTS (
-							SELECT 1
-							FROM public.proyectos_usuarios pu
-							WHERE pu.proyecto_id = p.id
-								AND pu.correo = $${reviewerIndex}
-								AND pu.rol IN ('administrar', 'revisar')
-						)
-					)
-			)
-		  RETURNING id, status
+		  WHERE registro.id = $${downloadIdIndex} AND ${permisoRevision("registro", "NO REVISADO")}
+          AND registro.status = 'NO REVISADO'
+          RETURNING id, status
 		`
 		const updateSql = {
 		  text: query,
@@ -1061,7 +976,7 @@ downloadsController.updateStatusReviewer = async (req, res) => {
 		});
 	  } catch (error) {
 		// Devuelve una respuesta con el mensaje de error
-		return res.status(400).send({ message: error.message });
+		return res.status(400).send({ message: "No fue posible completar la operación de descarga." });
 	  }
 };
 
@@ -1120,9 +1035,9 @@ downloadsController.updateStatusReviewer = async (req, res) => {
  *         description: El proyecto no tiene aportes aprobados.
  */
 downloadsController.listOwnerDownloads = async (req, res) => {
+	let filepath;
 	try {
 		if (!req.body.project_id) return res.status(400).send({ message: "Id de proyecto faltante" });
-		if (!req.body.user_id) return res.status(400).send({ message: "user id faltante" });
 		if (!req.body.project_name) return res.status(400).send({ message: "nombre del proyecto faltante" });
 		const format = normalizeFormat(req.body.format);
 		const includeMedia = req.body.include_media !== false && req.body.include_media !== 'false';
@@ -1137,10 +1052,14 @@ downloadsController.listOwnerDownloads = async (req, res) => {
 				FROM public.levantamientos l
 				INNER JOIN public.proyectos p ON p.id = l.id_proyecto
 				WHERE l.status = 'APROBADO'
-					AND l.id_proyecto = $1
+					AND l.id_proyecto = $2 AND (p.id_propietario = $1 OR EXISTS (
+                      SELECT 1 FROM public.proyectos_usuarios pu
+                      WHERE pu.proyecto_id = p.id AND pu.correo = $1
+                        AND pu.rol IN ('administrar', 'revisar')
+                    ))
 				ORDER BY l.id
 			`,
-			values: [projectId],
+			values: [req.user.email, projectId],
 		});
 
 		if (!contributions.length) {
@@ -1158,6 +1077,7 @@ downloadsController.listOwnerDownloads = async (req, res) => {
 			uploadsRoot: path.resolve(process.cwd(), 'uploads'),
 		});
 
+		filepath = generated.filePath;
 		const { rows } = await databasePool.query({
 			text: `
 				INSERT INTO public.descargas(
@@ -1176,24 +1096,47 @@ downloadsController.listOwnerDownloads = async (req, res) => {
 			values: [
 				req.body.project_name,
 				req.body.descriptionFileToExport || null,
-				req.body.user_id,
+				req.user.email,
 				new Date(),
-				generated.fileName,
+				path.join('downloads', generated.fileName),
 				"NO REVISADO",
 				projectId,
 				generated.format,
 			],
 		});
+		if (!rows.length) throw new Error('No se pudo guardar la solicitud.');
 
 		return res.status(201).json(rows);
-
 	} catch (error) {
-		console.log(error)
+		if (filepath) await fs.promises.unlink(filepath).catch(fallo => registrarFallo(req, 'limpiar_exportacion', fallo));
+		registrarFallo(req, 'procesar_descarga', error);
 		return res.status(error.statusCode || 400).send({
-			message: error.message,
+			message: 'No fue posible completar la operación de descarga.',
 			status: 'Error'
 		});
 	}
 }
+
+downloadsController.downloadApprovedFile = async (req, res, next) => {
+  try {
+    const { rows } = await databasePool.query({
+      text: `SELECT file_path, nombre_descarga
+        FROM public.descargas
+        WHERE id = $1 AND usuario_id = $2 AND status = 'APROBADO'`,
+      values: [req.params.id, req.user.email]
+    });
+    const file = rows[0] && await resolverExportacion(rows[0].file_path);
+    if (!file) return res.status(404).json({ message: 'Descarga no disponible.' });
+
+    res.set('Cache-Control', 'private, no-store');
+    const label = String(rows[0].nombre_descarga || 'resultados').replace(/[\\/\r\n]/g, '_');
+    const name = label.toLowerCase().endsWith('.zip') ? label : label + '.zip';
+    return res.download(file, name, (error) => {
+      if (error) next(error);
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
 
 module.exports = downloadsController;

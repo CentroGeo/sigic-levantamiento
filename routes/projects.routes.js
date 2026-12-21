@@ -11,22 +11,24 @@ const filer = new Filer("proyectos", "imagen");
 
 //Apis para las vista de usuario 
 router.get('/public', projectsController.publicProjects);
-router.get('/public/:id/contributions/:contributionId', projectsController.publicContributionDetail);
-router.get('/public/:id', projectsController.publicProjectDetail);
-router.post('/own', projectsController.ownprojects);
-router.post('/shared', projectsController.sharedProjects);
+const { proyectoEnVisor, fichaPublica, entregarAdjunto } = require('../controllers/adjuntos.controller');
+router.get('/public/:id', proyectoEnVisor);
+router.get('/public/:id/contributions/:contributionId', fichaPublica);
+router.get('/public/:id/contributions/:contributionId/media/:index', entregarAdjunto(true));
+router.post('/own', validarToken, projectsController.ownprojects);
+router.post('/shared', validarToken, projectsController.sharedProjects);
 
 //Apis para creación, edición y desactivación de proyectos
-router.post('/create', filer.sigleUpload("image"), projectsController.createProject);
-router.put('/update/:id', filer.sigleUpload("image"), projectsController.updateProject);
-router.put('/deactivate/:id', projectsController.deactivateProject);
-router.post('/register/:id', projectsController.getRegisterProject);
+router.post('/create', validarToken, filer.sigleUpload("image"), projectsController.createProject);
+router.put('/update/:id', validarToken, filer.sigleUpload("image"), projectsController.updateProject);
+router.put('/deactivate/:id', validarToken, projectsController.deactivateProject);
+router.post('/register/:id', validarToken, projectsController.getRegisterProject);
 
 //Apis para compartir proyectos con otros usuarios
-router.post('/shared/:project/user/list', projectsController.sharedProjectsUserList);
-router.post('/shared/:project/user/add', projectsController.sharedProjectsUserAdd);
-router.delete('/shared/:project/user/:user_id/remove', projectsController.sharedProjectsUserRemove);
-router.post('/shared/:project/user/:user_id/update', projectsController.sharedProjectsUserUpdate);
+router.post('/shared/:project/user/list', validarToken, projectsController.sharedProjectsUserList);
+router.post('/shared/:project/user/add', validarToken, projectsController.sharedProjectsUserAdd);
+router.delete('/shared/:project/user/:user_id/remove', validarToken, projectsController.sharedProjectsUserRemove);
+router.post('/shared/:project/user/:user_id/update', validarToken, projectsController.sharedProjectsUserUpdate);
 
 //Apis para las vistas de revisores
 router.post('/reviewer/list', validarToken, projectsController.reviewerProjects);

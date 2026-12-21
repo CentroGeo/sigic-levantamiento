@@ -1,3 +1,4 @@
+const { estadoValido, correoValido } = require('../helpers/filtrosLevantamiento');
 const Sender = require('../helpers/Sender');
 const { databasePool } = require('../postgres.db');
 const EventEmitter = require('events');
@@ -44,7 +45,7 @@ notificationController.getRolUser = async (req, res) => {
     // Verifica si el usuario proporcion  el email del usuario
     const userEmail = req.body.email;
 
-    if (!userEmail) {
+    if (!correoValido(userEmail)) {
       return res.status(400).send({ message: "Correo electr nico faltante" });
     }
 
@@ -54,13 +55,14 @@ notificationController.getRolUser = async (req, res) => {
       FROM public.proyectos AS l
       INNER JOIN proyectos_usuarios pu ON l.id = pu.proyecto_id
       WHERE 
-        (pu.correo = '${userEmail}'
+        (pu.correo = $1
         AND pu.rol IN ('administrar', 'revisar'))
-        or l.id_propietario = '${userEmail}'
+        or l.id_propietario = $1
     `;
 
     const { rows } = await databasePool.query({
-      text: query
+      text: query,
+      values: [userEmail]
     });
     
     // Obtiene el n  mero de proyectos en los que el usuario tiene acceso y no ha sido notificado
@@ -131,7 +133,7 @@ notificationController.projectsOwnershipNotification = async (req, res) => {
   /**
    * Verifica si el usuario proporcion  el email del usuario
    */
-  if (!req.body.email)
+  if (!correoValido(req.body?.email))
     return res.status(400).send({ message: "Correo electr nico faltante" });
   
   const userEmail = req.body.email;
@@ -146,7 +148,7 @@ notificationController.projectsOwnershipNotification = async (req, res) => {
     FROM public.proyectos AS l
     INNER JOIN proyectos_usuarios pu ON l.id = pu.proyecto_id
     WHERE 
-      pu.correo = '${userEmail}'
+      pu.correo = $1
       AND pu.es_notificado = true
       AND pu.rol IN ('administrar', 'revisar', 'aporta', 'ver')
     GROUP BY l.id
@@ -158,7 +160,8 @@ notificationController.projectsOwnershipNotification = async (req, res) => {
      * Ejecuta la consulta y devuelve el resultado
      */
     const { rows } = await databasePool.query({
-      text: query
+      text: query,
+      values: [userEmail]
     });
   
     return res.status(200).send({
@@ -217,7 +220,7 @@ notificationController.projectsOwnershipNotification = async (req, res) => {
  */
 notificationController.projectsOwnershipNotificationDown = async (req, res) => {
   // Verifica si el usuario proporcion  el email del usuario
-  if (!req.body.email)
+  if (!correoValido(req.body?.email))
     return res.status(400).send({ message: "Correo electr nico faltante" });
   
   const userEmail = req.body.email;
@@ -228,7 +231,7 @@ notificationController.projectsOwnershipNotificationDown = async (req, res) => {
     SET es_notificado = FALSE
     FROM public.proyectos l
     WHERE l.id = pu.proyecto_id
-      AND pu.correo = '${userEmail}'
+      AND pu.correo = $1
       AND pu.es_notificado = TRUE
       AND pu.rol IN ('administrar', 'revisar', 'aporta', 'ver')
     RETURNING *
@@ -236,7 +239,8 @@ notificationController.projectsOwnershipNotificationDown = async (req, res) => {
 
   try {
     const { rows } = await databasePool.query({
-      text: query
+      text: query,
+      values: [userEmail]
     });
 
     return res.status(200).send({
@@ -295,8 +299,12 @@ notificationController.projectsOwnershipNotificationDown = async (req, res) => {
  *                         description: N  mero de notificaciones pendientes en el proyecto
  */
 notificationController.raisingOwnershipNotification = async (req, res) => {
+  if (!estadoValido(req.body?.status, 'aporte')) {
+    return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+  }
+
   // Verifica si el usuario proporcion  el email del usuario
-  if (!req.body.email)
+  if (!correoValido(req.body?.email))
     return res.status(400).send({ message: "Correo electr nico faltante" });
 
   const userEmail = req.body.email;
@@ -305,13 +313,14 @@ notificationController.raisingOwnershipNotification = async (req, res) => {
   const query = `
         SELECT distinct l.status, count(*) as total
         from levantamientos l 
-        where l.usuario_id = '${userEmail}' and l.status = '${req.body.status}' and l.es_notificado = true
+        where l.usuario_id = $1 and l.status = $2 and l.es_notificado = true
         group by l.status
     `;
 
   try {
     const { rows } = await databasePool.query({
-      text: query
+      text: query,
+      values: [userEmail, req.body.status]
     });
 
     return res.status(200).send({
@@ -374,8 +383,12 @@ notificationController.raisingOwnershipNotification = async (req, res) => {
  *                         description: N  mero de notificaciones pendientes en el proyecto
  */
 notificationController.raisingOwnershipNotificationDown = async (req, res) => {
+  if (!estadoValido(req.body?.status, 'aporte')) {
+    return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+  }
+
   // Verifica si el usuario proporcion  el email del usuario
-  if (!req.body.email)
+  if (!correoValido(req.body?.email))
     return res.status(400).send({ message: "Correo electronico faltante" });
 
   const userEmail = req.body.email;
@@ -384,15 +397,16 @@ notificationController.raisingOwnershipNotificationDown = async (req, res) => {
   const query = `
       UPDATE levantamientos l
       SET es_notificado = FALSE
-      WHERE l.usuario_id = '${userEmail}'
-        AND l.status = '${req.body.status}'
+      WHERE l.usuario_id = $1
+        AND l.status = $2
         AND l.es_notificado = TRUE
       returning *
     `;
 
   try {
     const { rows } = await databasePool.query({
-      text: query
+      text: query,
+      values: [userEmail, req.body.status]
     });
 
     return res.status(200).send({
@@ -453,18 +467,19 @@ notificationController.raisingOwnershipNotificationDown = async (req, res) => {
  *                         description: N  mero de notificaciones pendientes en el estado
  */
 notificationController.downloadOwnershipNotification = async (req, res) => {
-	if (!req.body.email) return res.status(400).send({ message: "Correo electr nico faltante" });
+	if (!correoValido(req.body?.email)) return res.status(400).send({ message: "Correo electr nico faltante" });
 
 	let query = `
     SELECT distinct l.status, count(*) as total
 		FROM public.Descargas as l
-		where l.usuario_id = '${req.body.email}' and l.es_notificado = true
+		where l.usuario_id = $1 and l.es_notificado = true
     group by l.status
 	`
 
 	try {
 		const { rows } = await databasePool.query({
-			text: query
+			text: query,
+			values: [req.body.email]
 		});
 
 		return res.status(200).send({
@@ -535,21 +550,26 @@ notificationController.downloadOwnershipNotification = async (req, res) => {
  * @returns {Promise<object>} - Promise with response object
  */
 notificationController.downloadOwnershipNotificationDown = async (req, res) => {
-	if (!req.body.email) return res.status(400).send({ message: "Correo electr nico faltante" });
+  if (!estadoValido(req.body?.status, 'descarga')) {
+    return res.status(400).send({ message: 'El estado del filtro no es válido.' });
+  }
+
+	if (!correoValido(req.body?.email)) return res.status(400).send({ message: "Correo electr nico faltante" });
 
 	// Desactiva las notificaciones de descargas pendientes de un usuario
 	const query = `
 		UPDATE descargas l
     SET es_notificado = FALSE
-    WHERE l.usuario_id = '${req.body.email}'
-      AND l.status = '${req.body.status}'
+    WHERE l.usuario_id = $1
+      AND l.status = $2
       AND l.es_notificado = TRUE
     returning *
 	`;
 
 	try {
 		const { rows } = await databasePool.query({
-			text: query
+			text: query,
+			values: [req.body.email, req.body.status]
 		});
 
 		return res.status(200).send({
@@ -617,7 +637,7 @@ notificationController.downloadOwnershipNotificationDown = async (req, res) => {
  */
 notificationController.raisingReviewerNotifications = async (req, res) => {
 
-    if (!req.body.email)
+    if (!correoValido(req.body?.email))
       return res.status(400).send({ message: "Correo electrónico faltante" });
   
     let query = `
@@ -626,12 +646,13 @@ notificationController.raisingReviewerNotifications = async (req, res) => {
               l.nombre as title, 
               CONCAT('apidev/', REPLACE(l.media_folder,'./','')) as path_media_folder
           from levantamientos l 
-          where l.id_curador = '${req.body.email}' and l.curador_notificado = true
+          where l.id_curador = $1 and l.curador_notificado = true
       `;
 
     try {
       const { rows } = await databasePool.query({
-        text: query
+        text: query,
+        values: [req.body.email]
       });
   
       return res.status(200).send({
@@ -699,7 +720,7 @@ notificationController.raisingReviewerNotifications = async (req, res) => {
  *                         description: Ruta de la carpeta de medios del proyecto
  */
 notificationController.projectsReviewerNotifications = async (req, res) => {
-    if (!req.body.email)
+    if (!correoValido(req.body?.email))
       return res.status(400).send({ message: "Correo electrónico faltante" });
   
     // Obtiene la lista de proyectos pendientes de revisi n de un usuario
@@ -710,12 +731,13 @@ notificationController.projectsReviewerNotifications = async (req, res) => {
               l.region as ruta, 
               CONCAT('apidev/', REPLACE(l.imagen,'./','')) as path_media_folder 
           from proyectos l
-          where l.id_curador = '${req.body.email}' and l.curador_notificado = true
+          where l.id_curador = $1 and l.curador_notificado = true
       `;
   
     try {
       const { rows } = await databasePool.query({
-        text: query
+        text: query,
+        values: [req.body.email]
       });
   
       return res.status(200).send({
