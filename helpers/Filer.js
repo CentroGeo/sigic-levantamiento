@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const multer = require('multer');
+const { registrarFallo } = require('./registroOperativo');
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -112,7 +113,7 @@ class Filer {
         }
         res.once('finish', () => {
           if (res.statusCode >= 400) {
-            for (const file of moved) fs.rm(file, { force: true }).catch(error => console.error(error.message));
+            for (const file of moved) fs.rm(file, { force: true }).catch(error => registrarFallo(req, 'limpiar_adjunto', error));
           }
         });
       } catch (error) {
@@ -125,7 +126,7 @@ class Filer {
         }
         return next(error);
       } finally {
-        if (staging) await fs.rm(staging, { recursive: true, force: true }).catch(error => console.error(error.message));
+        if (staging) await fs.rm(staging, { recursive: true, force: true }).catch(error => registrarFallo(req, 'limpiar_temporales', error));
         delete req.uploadStaging;
       }
       return next();
@@ -133,4 +134,4 @@ class Filer {
   }
 }
 
-module.exports = Filer;\n
+module.exports = Filer;

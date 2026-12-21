@@ -1,3 +1,4 @@
+const { registrarFallo } = require('../helpers/registroOperativo');
 const { paginaValida, estadoValido, idValido } = require('../helpers/filtrosLevantamiento');
 const { permisoRevision } = require('../helpers/permisoRevision');
 const { databasePool } = require("../postgres.db");
@@ -111,9 +112,6 @@ const levantamientosController = {};
  */
 levantamientosController.create = async (req, res) => {
 
-  console.log("***********************");
-  console.log("crear levantamiento");
-  console.log(req.body);
   let sql_insert = "";
   let json_respuestas = null;
   let array_multimedia = [];
@@ -127,7 +125,6 @@ levantamientosController.create = async (req, res) => {
       in_situ = false;
     } else {
       //viene de app
-      console.log("viene de app");
       if (req.body.isFromGallery != null) {
         //si se mandó el id de proyecto (es opcional)
         isFromGallery = req.body.isFromGallery;
@@ -142,7 +139,6 @@ levantamientosController.create = async (req, res) => {
     let tiene_ficha = false;
 
     if (req.body.respuestas) {
-      console.log("hay respuestas");
       //itera sobre el objeto de respuestas
       Object.entries(req.body.respuestas).forEach(
         ([id_pregunta, respuesta]) => {
@@ -158,12 +154,10 @@ levantamientosController.create = async (req, res) => {
         }
       );
 
-      console.log(req.body.respuestas);
       json_respuestas = req.body.respuestas;
 
       tiene_ficha = true;
     } else {
-      console.log("no hay respuestas");
       tiene_ficha = false;
       json_respuestas = null;
     }
@@ -188,15 +182,10 @@ levantamientosController.create = async (req, res) => {
         if (queryResultMunicipio["rows"].length > 0) {
           estado = queryResultMunicipio.rows[0].entidad_nombre;
           municipio = queryResultMunicipio.rows[0].municipio_nombre;
-          console.log("estado: ", estado);
-          console.log("municipio: ", municipio);
-        } else {
-          console.log("no se encontró estado y municipio");
         }
       }
     } catch (error) {
-      console.log("Error tratando de consultar municipio");
-      console.log(error);
+      registrarFallo(req, 'procesar_aporte', error);
     }
 
     try {
@@ -213,25 +202,19 @@ levantamientosController.create = async (req, res) => {
       ) {
         if (queryResultLocalidad["rows"].length > 0) {
           localidad = queryResultLocalidad.rows[0].localidad_urbana_nombre;
-          console.log("localidad:", localidad);
-        } else {
-          console.log("No se encontró localidad");
         }
       }
     } catch (error) {
-      console.log("Error tratando de consultar localidad");
-      console.log(error);
+      registrarFallo(req, 'procesar_aporte', error);
     }
 
     //--correccion fecha de 12 hrs dsde mac y iOS
     let fecha_levantamiento = req.body.fecha_levantamiento;
-    //console.log(fecha_levantamiento<)
 
     if (
       req.body.fecha_levantamiento.includes("a.m.") ||
       req.body.fecha_levantamiento.includes("p.m.")
     ) {
-      console.log("formato de 12 horas!!!!! convertir a 24"); //puede venir de mac o iOS
       try {
         fecha_levantamiento = moment(
           req.body.fecha_levantamiento,
@@ -249,8 +232,7 @@ levantamientosController.create = async (req, res) => {
         }
 
       } catch (error) {
-        console.log("Error al converto fecha de 12 horas");
-        console.log(error);
+        registrarFallo(req, 'procesar_aporte', error);
         fecha_levantamiento = new Date();
       }
     }
@@ -265,7 +247,6 @@ levantamientosController.create = async (req, res) => {
       default_status = "NO REVISADO";
     }
 
-    console.log("REQ BODY", req.body)
     const { rows } = await databasePool.query({
       text: `INSERT INTO public.levantamientos(
                 usuario_id, 
@@ -350,7 +331,6 @@ levantamientosController.create = async (req, res) => {
     let levantamiento_id;
 
     if (rows[0]) {
-      console.log("se guardo");
       levantamiento_id = rows[0].id;
 
       return res.status(200).send({
@@ -360,12 +340,10 @@ levantamientosController.create = async (req, res) => {
       });
     }
   } catch (error) {
-    console.log("Hubo un error al guardar el levantamiento:");
-    console.log(error);
+    registrarFallo(req, 'procesar_aporte', error);
     return res.status(400).send({
       status: "Error",
-      message: error.message,
-      error: error
+      message: "No fue posible completar la operación del aporte.",
     });
   }
 };
@@ -461,9 +439,6 @@ levantamientosController.create = async (req, res) => {
  */
 levantamientosController.createLevantamiento = async (req, res) => {
 
-  console.log("***********************");
-  console.log("crear levantamiento");
-  console.log(req.body);
   let sql_insert = "";
   let json_respuestas = null;
   const adjuntos = (req.files || []).map(file => ({ fileName: file.path, mimeType: file.mimetype }));
@@ -478,7 +453,6 @@ levantamientosController.createLevantamiento = async (req, res) => {
     //   in_situ = false;
     // } else {
     //   //viene de app
-    //   console.log("viene de app");
     //   if (req.body.isFromGallery != null) {
     //     //si se mandó el id de proyecto (es opcional)
     //     isFromGallery = req.body.isFromGallery;
@@ -502,7 +476,6 @@ levantamientosController.createLevantamiento = async (req, res) => {
       return res.status(400).send({ message: "El estado inicial del aporte no es válido." });
     }
 
-    console.log("REQ BODY", req.body)
     const { rows } = await databasePool.query({
       text: `INSERT INTO public.levantamientos(
                 usuario_id, 
@@ -596,7 +569,6 @@ levantamientosController.createLevantamiento = async (req, res) => {
     let levantamiento_id;
 
     if (rows[0]) {
-      console.log("se guardo");
       levantamiento_id = rows[0].id;
 
       return res.status(200).send({
@@ -607,12 +579,10 @@ levantamientosController.createLevantamiento = async (req, res) => {
     }
     return res.status(404).send({ message: "Proyecto no disponible para aportar." });
   } catch (error) {
-    console.log("Hubo un error al guardar el levantamiento:");
-    console.log(error);
+    registrarFallo(req, 'procesar_aporte', error);
     return res.status(400).send({
       status: "Error",
-      message: error.message,
-      error: error
+      message: "No fue posible completar la operación del aporte.",
     });
   }
 };
@@ -685,8 +655,6 @@ levantamientosController.getRegister = async (req, res) => {
 
     let respuestas = [];
 
-    console.log(rows);
-    console.log(rows.length);
     if (rows.length > 0) {
       // Convierte la ficha del proyecto en un array de objetos
       Object.entries(rows[0]["ficha_proyecto"]).forEach(([key, value]) => {
@@ -703,8 +671,8 @@ levantamientosController.getRegister = async (req, res) => {
       levantamientos: exist.rows[0].levantamientos ? true : false
     });
   } catch (error) {
-    console.log(error);
-    return res.status(400).send({ message: error.message });
+    registrarFallo(req, 'procesar_aporte', error);
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 };
 
@@ -773,14 +741,11 @@ levantamientosController.getRegisterV2 = async (req, res) => {
 
     let respuestas = [];
 
-    console.log(rows);
-    console.log(rows.length);
     if (rows.length > 0) {
       Object.entries(rows[0]["respuestas_ficha"]).forEach(([key, value]) => {
         respuestas.push(value);
       });
 
-    } else {
     }
 
     return res.status(200).send({
@@ -805,8 +770,8 @@ levantamientosController.getRegisterV2 = async (req, res) => {
       insitu: rows.length > 0 ? rows[0].insitu : null
     });
   } catch (error) {
-    console.log(error);
-    return res.status(400).send({ message: error.message });
+    registrarFallo(req, 'procesar_aporte', error);
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 };
 
@@ -918,11 +883,10 @@ levantamientosController.listUser = async (req, res) => {
     });
 
   } catch (error) {
-    console.log(error);
+    registrarFallo(req, 'procesar_aporte', error);
     return res.status(400).send({
       status: "Error",
-      error: error,
-      message: error.message
+      message: "No fue posible completar la operación del aporte."
     });
   }
 };
@@ -977,7 +941,10 @@ levantamientosController.listChat = async (req, res) => {
       values: [req.body.id]
     })
     .then(result => res.status(201).json(result.rows))
-    .catch(error => res.status(400).send(error));
+    .catch(error => {
+      registrarFallo(req, 'consultar_mensajes', error);
+      return res.status(400).send({ message: 'No fue posible consultar los mensajes.' });
+    });
 };
 
 
@@ -1073,8 +1040,8 @@ levantamientosController.chatReviewer = async (req, res) => {
       message: "levantamiento actualizado"
     });
   } catch (error) {
-    console.log(error);
-    return res.status(400).send({ message: error.message });
+    registrarFallo(req, 'procesar_aporte', error);
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 }
 
@@ -1158,8 +1125,8 @@ levantamientosController.chatCreator = async (req, res) => {
       message: "levantamiento actualizado"
     });
   } catch (error) {
-    console.log(error);
-    return res.status(400).send({ message: error.message });
+    registrarFallo(req, 'procesar_aporte', error);
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 }
 
@@ -1271,11 +1238,10 @@ levantamientosController.listReviewer = async (req, res) => {
     });
 
   } catch (error) {
-    console.log(error);
+    registrarFallo(req, 'procesar_aporte', error);
     return res.status(400).send({
       status: "Error",
-      error: error,
-      message: error.message
+      message: "No fue posible completar la operación del aporte."
     });
   }
 };
@@ -1386,7 +1352,7 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
     });
   } catch (error) {
     // Devuelve una respuesta con el mensaje de error
-    return res.status(400).send({ message: error.message });
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 };
 
@@ -1428,7 +1394,7 @@ levantamientosController.deleteLevantamiento = async (req, res) => {
       message: "levantamiento eliminado"
     });
   } catch (error) {
-    return res.status(400).send({ message: error.message });
+    return res.status(400).send({ message: "No fue posible completar la operación del aporte." });
   }
 }
 module.exports = levantamientosController;

@@ -1,3 +1,4 @@
+const { registrarFallo } = require('../helpers/registroOperativo');
 const { paginaValida, estadoValido } = require('../helpers/filtrosLevantamiento');
 const { nuevaRutaExportacion, resolverExportacion } = require('../helpers/archivosExportacion');
 const { permisoRevision } = require('../helpers/permisoRevision');
@@ -6,6 +7,7 @@ const moment = require('moment')
 const XLSX = require('xlsx');
 const fs = require('fs');
 const JSZip = require('jszip');
+const { pipeline } = require('node:stream/promises');
 
 const downloadsController = {};
 
@@ -123,8 +125,8 @@ downloadsController.listUserDownload = async (req, res) => {
 		});
 	} catch (error) {
 		// En caso de error, devuelve un mensaje de error
-		console.log(error);
-		return res.status(400).send({ message: error.message });
+		registrarFallo(req, 'procesar_descarga', error);
+		return res.status(400).send({ message: "No fue posible completar la operación de descarga." });
 	}
 }
 
@@ -185,7 +187,7 @@ downloadsController.removeUserDownload = async (req, res) => {
 		});
 	} catch (error) {
 		// En caso de error, devuelve un mensaje de error
-		return res.status(400).send({ message: error.message });
+		return res.status(400).send({ message: "No fue posible completar la operación de descarga." });
 	}
 }
 
@@ -230,15 +232,13 @@ downloadsController.removeUserDownload = async (req, res) => {
  * 
  */
 downloadsController.userDownloadRegisters = async (req, res) => {
-	console.log("exportLevantamientos")
+	let filepath;
 	try {
-		console.log(req.body)
 
 		let arrIDLevantamiento = []
 		const idUsuario = req.user.email;
 		let nombreArchivo, descripcionArchivo = null
 		let statusLev = "NO REVISADO"
-		let filepath = ""
 
 		let fechaLevantamiento = null
 		let info = {}
@@ -248,7 +248,6 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 		let fileNameXLSXToCreate = null
 		let fileNameXLSXIncomplete = null
 		let mediaArr = {}
-		let rows = null
 		let result = null
 
 		if (req.body.idLevantamiento != undefined)
@@ -387,7 +386,6 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 								})
 							}
 							else { //la subpregunta no es array, es objeto (versión antigua)
-								console.log("es objeto")
 								if (pregunta["respuesta"]["subpregunta"]["tipo"] == 'ABIERTA') {
 									texto_respuestas += pregunta["respuesta"]["subpregunta"]["id_pregunta"] + ".- " + pregunta["respuesta"]["subpregunta"]["texto"] + ". R=" + pregunta["respuesta"]["subpregunta"]["respuesta"] + "\n";
 									info[pregunta["respuesta"]["subpregunta"]["id_pregunta"] + ".- " + pregunta["respuesta"]["subpregunta"]["texto"]] = pregunta["respuesta"]["subpregunta"]["respuesta"]
@@ -496,7 +494,6 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 								})
 							}
 							else { //la subpregunta no es array, es objeto (versión antigua)
-								console.log("es objeto")
 
 								if (pregunta["respuesta"]["subpregunta"]["tipo"] == 'ABIERTA') {
 									texto_respuestas += pregunta["respuesta"]["subpregunta"]["id_pregunta"] + ".- " + pregunta["respuesta"]["subpregunta"]["texto"] + ". R=" + pregunta["respuesta"]["subpregunta"]["respuesta"] + "\n";
@@ -551,45 +548,35 @@ downloadsController.userDownloadRegisters = async (req, res) => {
 					let imageData = fs.readFileSync(image)
 					img.file(fileImage, imageData);
 				} catch (error) {
-					console.log("fileImage " + image + " no encontado, ignorando.")
-					//console.log(error)
+					registrarFallo(req, 'leer_evidencia_exportacion', error);
 				}
 			}
 		})
 
-		const nombreArchivoZIP = filepath
 
-		zip.generateNodeStream({ type: 'nodebuffer', streamFiles: true })
-			.pipe(fs.createWriteStream(nombreArchivoZIP))
-			.on('finish', async function () {
-				console.log("zip generado!!!!")
-
-				let query = `
-					INSERT INTO public.descargas(nombre_descarga, descripcion, usuario_id, fecha_solicitud, file_path, status)
-					VALUES($1, $2, $3, $4, $5, $6)
-					returning *;
-				`;
-
-				({ rows } = await databasePool.query({
-					text: query,
-					values: [
-						nombreArchivo,
-						descripcionArchivo,
-						idUsuario,
-						new Date(),
-						filepath,
-						statusLev
-					]
-				}).then(result => res.status(201).json(result.rows)))
-
-			})
-
+		await pipeline(
+			zip.generateNodeStream({ type: 'nodebuffer', streamFiles: true }),
+			fs.createWriteStream(filepath)
+		);
+		const query = `
+			INSERT INTO public.descargas(nombre_descarga, descripcion, usuario_id, fecha_solicitud, file_path, status)
+			VALUES($1, $2, $3, $4, $5, $6)
+			returning *;
+		`;
+		const { rows: creadas } = await databasePool.query({
+			text: query,
+			values: [nombreArchivo, descripcionArchivo, idUsuario, new Date(), filepath, statusLev],
+		});
+		return res.status(201).json(creadas);
 
 	} catch (error) {
-		console.log(error)
+		if (filepath) {
+			await fs.promises.rm(filepath, { force: true })
+				.catch(fallo => registrarFallo(req, 'limpiar_exportacion', fallo));
+		}
+		registrarFallo(req, 'procesar_descarga', error);
 		return res.status(400).send({
-			message: error.message,
-			error: error,
+			message: "No fue posible completar la operación de descarga.",
 			status: 'Error'
 		});
 	}
@@ -731,8 +718,7 @@ downloadsController.listReviewer = async (req, res) => {
 	} catch (error) {
 		return res.status(400).send({
 			status: "Error",
-			error: error,
-			message: error.message
+			message: "No fue posible completar la operación de descarga."
 		});
 	}
 }
@@ -843,7 +829,7 @@ downloadsController.updateStatusReviewer = async (req, res) => {
 		});
 	  } catch (error) {
 		// Devuelve una respuesta con el mensaje de error
-		return res.status(400).send({ message: error.message });
+		return res.status(400).send({ message: "No fue posible completar la operación de descarga." });
 	  }
 };
 
@@ -889,6 +875,7 @@ downloadsController.updateStatusReviewer = async (req, res) => {
  *                   description: Mensaje de respuesta
  */
 downloadsController.listOwnerDownloads = async (req, res) => {
+	let filepath;
 	try {
 		if (!req.body.project_id) return res.status(400).send({ message: "Id de proyecto faltante" });
 		if (!req.body.project_name) return res.status(400).send({ message: "nombre del proyecto faltante" });
@@ -898,7 +885,6 @@ downloadsController.listOwnerDownloads = async (req, res) => {
 		let nombreArchivo = req.body.project_name
 		let descripcionArchivo = req.body.descriptionFileToExport
 		let idProyecto = req.body.project_id
-		let filepath = ""
 		let arrFileMedia = [];
 		let fechaLevantamiento = null
 		let info = {}
@@ -991,43 +977,33 @@ downloadsController.listOwnerDownloads = async (req, res) => {
 				let imageData = fs.readFileSync(image)
 				img.file(fileImage, imageData)
 			} catch (error) {
-				console.log("fileImage " + image + " no encontado, ignorando.")
+				registrarFallo(req, 'leer_evidencia_exportacion', error);
 			}
 		}
 
-		zip.generateNodeStream({ type: 'nodebuffer', streamFiles: true })
-			.pipe(fs.createWriteStream(filepath))
-			.on('finish', async function () {
-				console.log("zip generado!!!!")
-
-				let query = `
-					INSERT INTO public.descargas(nombre_descarga, descripcion, usuario_id, fecha_solicitud, file_path, status, id_proyecto)
-					VALUES($1, $2, $3, $4, $5, $6, $7)
-					returning *;
-				`;
-
-				const { rows } = await databasePool.query({
-					text: query,
-					values: [
-					  nombreArchivo,
-					  descripcionArchivo,
-					  idUsuario,
-					  new Date(),
-					  filepath,
-					  statusLev,
-					  idProyecto
-					]
-				});
-				
-				return res.status(201).json(rows);
-
-			})
+		await pipeline(
+			zip.generateNodeStream({ type: 'nodebuffer', streamFiles: true }),
+			fs.createWriteStream(filepath)
+		);
+		const query = `
+			INSERT INTO public.descargas(nombre_descarga, descripcion, usuario_id, fecha_solicitud, file_path, status, id_proyecto)
+			VALUES($1, $2, $3, $4, $5, $6, $7)
+			returning *;
+		`;
+		const { rows: creadas } = await databasePool.query({
+			text: query,
+			values: [nombreArchivo, descripcionArchivo, idUsuario, new Date(), filepath, statusLev, idProyecto],
+		});
+		return res.status(201).json(creadas);
 
 	} catch (error) {
-		console.log(error)
+		if (filepath) {
+			await fs.promises.rm(filepath, { force: true })
+				.catch(fallo => registrarFallo(req, 'limpiar_exportacion', fallo));
+		}
+		registrarFallo(req, 'procesar_descarga', error);
 		return res.status(400).send({
-			message: error.message,
-			error: error,
+			message: "No fue posible completar la operación de descarga.",
 			status: 'Error'
 		});
 	}

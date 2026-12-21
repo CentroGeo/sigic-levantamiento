@@ -1,5 +1,5 @@
 const express = require('express');
-const morgan = require('morgan');
+const { registrarSolicitud, registrarFallo } = require('./helpers/registroOperativo');
 const path = require('path');
 const cors = require("cors");
 const swaggerJSDoc = require('swagger-jsdoc');
@@ -32,7 +32,7 @@ postgres.start(config.postgres.database);
 app.set('port', config.PORT);
 
 // Middlewares
-app.use(morgan('dev'));
+app.use(registrarSolicitud);
 app.use(cors());
 
 app.use(express.json({limit:'500mb'}));
@@ -56,6 +56,17 @@ app.use('/', require('./routes/eduNameStrict.routes'));
 
 // Static files
 app.use(express.static(path.join(__dirname, '..', 'frontend', 'dist', 'frontend')));
+
+app.use((error, req, res, _next) => {
+    registrarFallo(req, 'procesar_solicitud', error);
+    if (res.headersSent) {
+        res.destroy();
+        return;
+    }
+    const status = error?.status;
+    const code = Number.isInteger(status) && status >= 400 && status < 600 ? status : 500;
+    res.status(code).json({ message: 'No fue posible completar la solicitud.' });
+});
 
 const server = require('http').createServer(app);
 // const { startListen } = require('./controllers/socket.controller.js');
