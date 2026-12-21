@@ -1,10 +1,10 @@
 const express = require('express');
 const router = express.Router();
-const { validarToken } = require('../middleware/auth');
 
 const projectsController = require('../controllers/projects.controller');
 const Authenticator = require("../helpers/Authenticator");
 const Filer = require('../helpers/Filer');
+const { validarToken } = require('../middleware/auth');
 
 const auth = new Authenticator();
 const filer = new Filer("proyectos", "imagen");

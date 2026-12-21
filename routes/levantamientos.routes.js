@@ -16,6 +16,8 @@ router.post("/user/list", operacion('listar_aportes'), validarToken, levantamien
 //router.post("/user/create", levantamientosController.create);
 router.post("/user/create", operacion('guardar_aporte'), validarToken, filer.arrayUpload("media", 10), levantamientosController.createLevantamiento);
 router.delete("/user/register/:id", validarToken, levantamientosController.deleteLevantamiento);
+router.put("/user/update/:id", operacion('guardar_aporte'), validarToken, filer.arrayUpload("media", 10), levantamientosController.updateLevantamiento);
+router.get("/:id/export", operacion('exportar_aporte'), validarToken, levantamientosController.exportContribution);
 
 router.post('/user/register/v2', operacion('consultar_aporte'), validarToken, levantamientosController.getRegisterV2);
 const { entregarAdjunto } = require('../controllers/adjuntos.controller');
@@ -26,7 +28,7 @@ router.get('/user/register/:id/media/:index', validarToken, entregarAdjunto(fals
 
 //Api para revisor de levantamientos
 router.post("/reviewer/list", operacion('listar_revision_aportes'), validarToken, levantamientosController.listReviewer);
-router.post('/reviewer/status/:id', operacion('revisar_aporte'), validarToken, levantamientosController.reviewerLevantamientosStatus);
+router.post('/reviewer/status/:id', operacion('revisar_aporte'), validarToken, filer.arrayUpload("media", 10), levantamientosController.reviewerLevantamientosStatus);
 
 //Api para chat de un levantamiento
 router.post("/chat/list", operacion('consultar_mensajes'), levantamientosController.listChat);

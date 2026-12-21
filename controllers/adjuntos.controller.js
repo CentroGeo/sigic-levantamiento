@@ -30,7 +30,7 @@ function adjuntos(valor) {
 }
 
 function adjunto(item) {
-  const raw = typeof item === 'string' ? item : item?.fileName;
+  const raw = typeof item === 'string' ? item : (item?.fileName || item?.path);
   if (typeof raw !== 'string') return null;
   const relative = raw.replace(/^(?:\.\/|\/)?uploads\/levantamientos\//, '');
   if (relative === raw || relative.includes('\\') || relative.includes(':')

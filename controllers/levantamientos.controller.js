@@ -16,8 +16,134 @@ const { Query } = require("pg");
 const https = require("https");
 const moment = require("moment");
 const im = require("imagemagick");
+const {
+  generateContributionExport,
+  normalizeContributionFormat
+} = require("../services/contribution-exporter");
 
 const levantamientosController = {};
+const REVIEW_STATUSES = new Set(["NO REVISADO", "APROBADO", "RECHAZADO"]);
+const REVIEW_PAGE_SIZE = 12;
+
+/** Normaliza el correo utilizado en las validaciones de acceso a aportes. */
+function normalizeEmail(value) {
+  return String(value || "").trim();
+}
+
+/** Normaliza la paginación de los paneles administrativos de aportes. */
+function normalizePage(value) {
+  const page = Number.parseInt(value, 10);
+  return Number.isInteger(page) && page > 0 ? page : 1;
+}
+
+/**
+ * @swagger
+ * /raising/{id}/export:
+ *   get:
+ *     tags: [Levantamientos]
+ *     summary: Descarga un aporte en un formato geográfico
+ *     description: Genera un ZIP con el archivo geográfico, el diccionario de datos y su carpeta multimedia.
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Identificador del aporte.
+ *       - in: query
+ *         name: format
+ *         required: true
+ *         schema:
+ *           type: string
+ *           enum: [geojson, kml, shapefile]
+ *         description: Formato geográfico solicitado.
+ *       - in: query
+ *         name: email
+ *         required: true
+ *         schema:
+ *           type: string
+ *           format: email
+ *         description: Correo utilizado para validar el acceso al aporte.
+ *     responses:
+ *       200:
+ *         description: Archivo ZIP generado correctamente.
+ *         headers:
+ *           Content-Disposition:
+ *             schema:
+ *               type: string
+ *             description: Nombre sugerido para el archivo ZIP.
+ *         content:
+ *           application/zip:
+ *             schema:
+ *               type: string
+ *               format: binary
+ *       400:
+ *         description: Parámetros incompletos o formato no soportado.
+ *       404:
+ *         description: Aporte inexistente o sin permiso de descarga.
+ *       422:
+ *         description: El aporte no contiene coordenadas válidas.
+ *       500:
+ *         description: No fue posible generar el archivo.
+ */
+levantamientosController.exportContribution = async (req, res) => {
+  try {
+    const contributionId = Number(req.params.id);
+    const email = req.user.email;
+    const format = normalizeContributionFormat(req.query.format);
+
+    if (!Number.isInteger(contributionId) || contributionId <= 0)
+      return res.status(400).send({ message: "ID de aporte inválido" });
+    if (!email)
+      return res.status(400).send({ message: "Correo electrónico faltante" });
+
+    const { rows } = await databasePool.query({
+      text: `
+        SELECT l.*, p.nombre AS nombre_proyecto
+        FROM public.levantamientos l
+        INNER JOIN public.proyectos p ON p.id = l.id_proyecto
+        WHERE l.id = $1
+          AND (
+            l.usuario_id = $2
+            OR p.id_propietario = $2
+            OR EXISTS (
+              SELECT 1
+              FROM public.proyectos_usuarios pu
+              WHERE pu.proyecto_id = l.id_proyecto
+                AND pu.correo = $2
+                AND pu.rol IN ('administrar', 'revisar')
+            )
+          )
+        LIMIT 1
+      `,
+      values: [contributionId, email]
+    });
+
+    if (!rows.length)
+      return res.status(404).send({ message: "Aporte no encontrado o sin permiso de descarga" });
+
+    const exported = await generateContributionExport(
+      rows[0],
+      format,
+      path.resolve(process.cwd(), "uploads")
+    );
+    res.set({
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      "Pragma": "no-cache",
+      "Expires": "0",
+      "Content-Type": exported.contentType,
+      "Content-Length": exported.data.length,
+      "Content-Disposition": `attachment; filename="${exported.fileName}"`
+    });
+    return res.send(exported.data);
+  } catch (error) {
+    registrarFallo(req, "exportar_aporte", error);
+    return res.status(error.statusCode || 500).send({
+      message: "No fue posible exportar el aporte"
+    });
+  }
+};
 
 
 
@@ -465,7 +591,7 @@ levantamientosController.createLevantamiento = async (req, res) => {
     // }
 
     let tiene_ficha = req.body.respuestas ? true : false;
-    json_respuestas = JSON.stringify(req.body.respuestas);
+    json_respuestas = req.body.respuestas;
 
     let estado = "";
     let municipio = "";
@@ -583,6 +709,83 @@ levantamientosController.createLevantamiento = async (req, res) => {
     return res.status(400).send({
       status: "Error",
       message: "No fue posible completar la operación del aporte.",
+    });
+  }
+};
+
+levantamientosController.updateLevantamiento = async (req, res) => {
+  try {
+    if (!idValido(req.params.id) || !idValido(req.body.id_proyecto)
+      || !['NO REVISADO', 'SIN EVALUAR'].includes(req.body.status)) {
+      return res.status(400).send({ message: "Datos de edición no válidos." });
+    }
+
+    const { rows: existentes } = await databasePool.query({
+      text: `
+        SELECT media_array
+        FROM public.levantamientos
+        WHERE id = $1 AND usuario_id = $2 AND id_proyecto = $3
+      `,
+      values: [req.params.id, req.user.email, req.body.id_proyecto]
+    });
+
+    if (!existentes.length) {
+      return res.status(404).send({ message: "Aporte no encontrado" });
+    }
+
+    const mediaExistente = Array.isArray(existentes[0].media_array)
+      ? existentes[0].media_array
+      : JSON.parse(existentes[0].media_array || "[]");
+    const mediaNueva = (req.files || []).map(file => ({ fileName: file.path, mimeType: file.mimetype }));
+
+    const { rows } = await databasePool.query({
+      text: `
+        UPDATE public.levantamientos
+        SET nombre = $1,
+            fecha_guardado = $2,
+            latitud = $3,
+            longitud = $4,
+            geom = ST_SetSRID(ST_MakePoint($4, $3), 4326),
+            id_proyecto = $5,
+            respuestas_ficha = $6,
+            tiene_ficha = $7,
+            media_array = $8,
+            ubicacion_sensible = $9,
+            ocultar_ficha = $10,
+            status = $11
+        WHERE id = $12 AND usuario_id = $13 AND id_proyecto = $5
+          AND status IN ('NO REVISADO', 'SIN EVALUAR', 'RECHAZADO')
+        RETURNING *
+      `,
+      values: [
+        req.body.titulo,
+        new Date(),
+        req.body.latitud,
+        req.body.longitud,
+        req.body.id_proyecto,
+        req.body.respuestas || null,
+        Boolean(req.body.respuestas),
+        JSON.stringify([...mediaExistente, ...mediaNueva]),
+        req.body.ubicacion_sensible,
+        req.body.ocultar_ficha,
+        req.body.status,
+        req.params.id,
+        req.user.email
+      ]
+    });
+
+    if (!rows.length) return res.status(404).send({ message: "Aporte no disponible para edición." });
+
+    return res.status(200).send({
+      status: "ok",
+      message: "Aporte actualizado",
+      levantamiento: rows[0]
+    });
+  } catch (error) {
+    registrarFallo(req, "guardar_aporte", error);
+    return res.status(400).send({
+      status: "Error",
+      message: "No fue posible actualizar el aporte."
     });
   }
 };
@@ -776,30 +979,30 @@ levantamientosController.getRegisterV2 = async (req, res) => {
 };
 
 /**
- * List the projects of a user
+ * Lista los aportes creados por un usuario.
  * @swagger
  * /raising/user/list:
  *   post:
  *     tags: [Levantamientos]
- *     summary: List the projects of a user
- *     description: List the projects of a user
+ *     summary: Lista los aportes de un usuario por estado
+ *     description: Obtiene de forma paginada los aportes creados por un usuario que coinciden con el estado solicitado.
  *     parameters:
  *       - in: query
  *         name: page
  *         required: false
- *         description: Page number
+ *         description: Número de página.
  *       - in: query
  *         name: limit
  *         required: false
- *         description: Number of projects per page
+ *         description: Número máximo de aportes por página.
  *       - in: body
  *         name: email
  *         required: true
- *         description: Email of the user
+ *         description: Correo electrónico del usuario.
  *       - in: body
  *         name: status
  *         required: true
- *         description: Status of the projects
+ *         description: Estado de los aportes.
  *     responses:
  *       200:
  *         description: OK
@@ -813,16 +1016,16 @@ levantamientosController.getRegisterV2 = async (req, res) => {
  *                   properties:
  *                     page:
  *                       type: integer
- *                       description: Page number
+ *                       description: Número de página.
  *                     limit:
  *                       type: integer
- *                       description: Number of projects per page
+ *                       description: Número máximo de aportes por página.
  *                     total:
  *                       type: integer
- *                       description: Total number of projects
+ *                       description: Total de aportes encontrados.
  *                     totalPages:
  *                       type: integer
- *                       description: Total number of pages
+ *                       description: Total de páginas.
  *                 levantamientos:
  *                   type: array
  *                   items:
@@ -830,13 +1033,13 @@ levantamientosController.getRegisterV2 = async (req, res) => {
  *                     properties:
  *                       id:
  *                         type: integer
- *                         description: ID of the project
+ *                         description: Identificador del aporte.
  *                       nombre:
  *                         type: string
- *                         description: Name of the project
+ *                         description: Nombre del aporte.
  *                       path_media_folder:
  *                         type: string
- *                         description: Path of the media folder of the project
+ *                         description: Referencias a los archivos multimedia del aporte.
  */
 levantamientosController.listUser = async (req, res) => {
   try {
@@ -892,21 +1095,28 @@ levantamientosController.listUser = async (req, res) => {
 };
 
 /**
- * List the chat of a levantamiento
+ * Consulta el historial de comunicación de un aporte.
  * @swagger
  * /raising/chat/list:
- *   get:
+ *   post:
  *     tags: [Levantamientos]
- *     summary: List the chat of a levantamiento
- *     description: List the chat of a levantamiento
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         description: ID del levantamiento
+ *     summary: Consulta el historial de comunicación de un aporte
+ *     description: Devuelve, en orden cronológico, los mensajes intercambiados durante la revisión de un aporte.
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [id]
+ *             properties:
+ *               id:
+ *                 type: integer
+ *                 minimum: 1
+ *                 description: Identificador del aporte.
  *     responses:
  *       200:
- *         description: OK
+ *         description: Historial obtenido correctamente.
  *         content:
  *           application/json:
  *             schema:
@@ -916,16 +1126,18 @@ levantamientosController.listUser = async (req, res) => {
  *                 properties:
  *                   id:
  *                     type: integer
- *                     description: ID of the message
+ *                     description: Identificador del mensaje.
  *                   texto:
  *                     type: string
- *                     description: Text of the message
+ *                     description: Contenido del mensaje.
  *                   fecha_hora:
  *                     type: string
- *                     description: Date and time of the message
+ *                     description: Fecha y hora de creación.
  *                   usuario_id:
- *                     type: integer
- *                     description: ID of the user who sent the message
+ *                     type: string
+ *                     description: Identificador de la persona que envió el mensaje.
+ *       400:
+ *         description: Identificador faltante o no válido.
  */
 levantamientosController.listChat = async (req, res) => {
   if (!idValido(req.body?.id)) return res.status(400).send({ message: 'Identificador no válido.' });
@@ -949,34 +1161,38 @@ levantamientosController.listChat = async (req, res) => {
 
 
 /**
- * Actualiza el estado de un levantamiento a EN REVISIÓN y notifica al curador
+ * Registra una observación del revisor.
  * @swagger
  * /raising/chat/reviewer/{id}:
  *   put:
  *     tags: [Levantamientos]
- *     summary: Actualiza el estado de un levantamiento a EN REVISIÓN y notifica al curador
- *     description: Actualiza el estado de un levantamiento a EN REVISIÓN y notifica al curador
+ *     summary: Registra una observación del revisor
+ *     description: Añade un mensaje al historial del aporte y actualiza su seguimiento dentro del proceso de revisión.
  *     parameters:
  *       - in: path
  *         name: id
  *         required: true
- *         description: ID del levantamiento
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Identificador del aporte.
  *     requestBody:
  *       required: true
  *       content:
  *         application/json:
  *           schema:
  *             type: object
+ *             required: [report, user_id]
  *             properties:
  *               report:
  *                 type: string
- *                 description: Reporte del curador
+ *                 description: Contenido de la observación.
  *               user_id:
- *                 type: integer
- *                 description: ID del curador
+ *                 type: string
+ *                 description: Identificador de la persona revisora.
  *     responses:
  *       200:
- *         description: Levantamiento actualizado
+ *         description: Observación registrada correctamente.
  *         content:
  *           application/json:
  *             schema:
@@ -984,7 +1200,9 @@ levantamientosController.listChat = async (req, res) => {
  *               properties:
  *                 status:
  *                   type: string
- *                   description: Estado del levantamiento
+ *                   description: Resultado de la operación.
+ *       400:
+ *         description: Mensaje o identificador de revisor faltante.
  */
 /* Actualiza el estado de un levantamiento a EN REVISIÓN y notifica al curador */
 levantamientosController.chatReviewer = async (req, res) => {
@@ -1046,34 +1264,38 @@ levantamientosController.chatReviewer = async (req, res) => {
 }
 
 /**
- * Actualiza el estado de un levantamiento a EN PAUSA y notifica al curador
+ * Registra una respuesta del autor del aporte.
  * @swagger
  * /raising/chat/creator/{id}:
  *   put:
  *     tags: [Levantamientos]
- *     summary: Actualiza el estado de un levantamiento a EN PAUSA y notifica al curador
- *     description: Actualiza el estado de un levantamiento a EN PAUSA y notifica al curador
+ *     summary: Registra una respuesta del autor del aporte
+ *     description: Añade una respuesta al historial del aporte y continúa su proceso de atención.
  *     parameters:
  *       - in: path
  *         name: id
  *         required: true
- *         description: ID del levantamiento
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Identificador del aporte.
  *     requestBody:
  *       required: true
  *       content:
  *         application/json:  
  *           schema:
  *             type: object
+ *             required: [report, user_id]
  *             properties:
  *               report:
  *                 type: string
- *                 description: Reporte del curador
+ *                 description: Contenido de la respuesta.
  *               user_id:
- *                 type: integer
- *                 description: ID del curador
+ *                 type: string
+ *                 description: Identificador del autor del aporte.
  *     responses:
  *       200:
- *         description: Levantamiento actualizado
+ *         description: Respuesta registrada correctamente.
  *         content:
  *           application/json:
  *             schema:
@@ -1081,7 +1303,9 @@ levantamientosController.chatReviewer = async (req, res) => {
  *               properties:
  *                 status:
  *                   type: string
- *                   description: Estado del levantamiento
+ *                   description: Resultado de la operación.
+ *       400:
+ *         description: Mensaje o identificador del autor faltante.
  */
 levantamientosController.chatCreator = async (req, res) => {
   if (!req.body.report) {
@@ -1131,33 +1355,40 @@ levantamientosController.chatCreator = async (req, res) => {
 }
 
 /**
- * List the projects that a user can review
+ * Lista los aportes que un usuario puede revisar.
  * @swagger
  * /raising/reviewer/list:
  *   post:
  *     tags: [Levantamientos]
- *     summary: List the projects that a user can review
- *     description: List the projects that a user can review
+ *     summary: Lista los aportes disponibles para revisión
+ *     description: Obtiene los aportes de proyectos propios o con permisos de administración/revisión, excluyendo los aportes creados por el revisor.
  *     parameters:
  *       - in: query
  *         name: page
  *         required: false
- *         description: Page number
- *       - in: query
- *         name: limit
- *         required: false
- *         description: Number of projects per page
- *       - in: body
- *         name: email
- *         required: true
- *         description: Email of the user
- *       - in: body
- *         name: status
- *         required: true
- *         description: Status of the projects
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Número de página.
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [email, status]
+ *             properties:
+ *               email:
+ *                 type: string
+ *                 format: email
+ *                 description: Correo del propietario, administrador o revisor.
+ *               status:
+ *                 type: string
+ *                 enum: [NO REVISADO, APROBADO, RECHAZADO]
+ *                 description: Estado de los aportes que se desea consultar.
  *     responses:
  *       200:
- *         description: OK
+ *         description: Listado obtenido correctamente.
  *         content:
  *           application/json:
  *             schema:
@@ -1168,16 +1399,16 @@ levantamientosController.chatCreator = async (req, res) => {
  *                   properties:
  *                     page:
  *                       type: integer
- *                       description: Page number
+ *                       description: Número de página.
  *                     limit:
  *                       type: integer
- *                       description: Number of projects per page
+ *                       description: Número máximo de aportes por página.
  *                     total:
  *                       type: integer
- *                       description: Total number of projects
+ *                       description: Total de aportes encontrados.
  *                     totalPages:
  *                       type: integer
- *                       description: Total number of pages
+ *                       description: Total de páginas.
  *                 levantamientos:
  *                   type: array
  *                   items:
@@ -1185,13 +1416,15 @@ levantamientosController.chatCreator = async (req, res) => {
  *                     properties:
  *                       id:
  *                         type: integer
- *                         description: ID of the project
+ *                         description: Identificador del aporte.
  *                       title:
  *                         type: string
- *                         description: Title of the project
+ *                         description: Título del aporte.
  *                       path_media_folder:
  *                         type: string
- *                         description: Path of the project media folder
+ *                         description: Referencias a los archivos multimedia del aporte.
+ *       400:
+ *         description: Correo faltante o estado no permitido.
  */
 levantamientosController.listReviewer = async (req, res) => {
   try {
@@ -1204,11 +1437,14 @@ levantamientosController.listReviewer = async (req, res) => {
     const offset = (page - 1) * limit;
 
 
+    // La revisión se concede por proyecto; ser autor de un aporte no otorga permisos
+    // administrativos y tampoco permite autoaprobarlo.
     const query = `
       SELECT 
         l.*, l.nombre as title, media_array as path_media_folder
       FROM levantamientos l
-      WHERE l.status = $2 AND ${permisoRevision("l")}
+      WHERE l.status = $2 AND l.usuario_id <> $1 AND (${permisoRevision("l")} OR ${permisoRevision("l", "NO REVISADO")})
+      ORDER BY l.fecha_guardado DESC, l.id DESC
       LIMIT $3
       OFFSET $4
     `;
@@ -1216,7 +1452,7 @@ levantamientosController.listReviewer = async (req, res) => {
     const countQuery = `
       SELECT COUNT(*) AS total
       FROM levantamientos l
-      WHERE l.status = $2 AND ${permisoRevision("l")}
+      WHERE l.status = $2 AND l.usuario_id <> $1 AND (${permisoRevision("l")} OR ${permisoRevision("l", "NO REVISADO")})
     `;
 
     const [{ rows: levantamientos }, { rows: countRows }] = await Promise.all([
@@ -1251,34 +1487,42 @@ levantamientosController.listReviewer = async (req, res) => {
  * /raising/reviewer/status/{id}:
  *   post:
  *     tags: [Levantamientos]
- *     summary: "Actualizar el estado de un levantamiento"
- *     description: "Actualizar el estado de un levantamiento"
+ *     summary: Actualiza el resultado de la revisión de un aporte
+ *     description: Permite al propietario, administrador o revisor autorizado aprobar, rechazar o devolver un aporte ajeno a revisión.
  *     parameters:
  *       - in: path
  *         name: id
  *         required: true
- *         description: ID del levantamiento a actualizar    
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Identificador del aporte.
  *     requestBody:
  *       required: true
  *       content:
  *         application/json:
  *           schema:
  *             type: object
+ *             required: [status, user_id]
  *             properties:
  *               status:
- *                 type: string 
- *                 description: Estado del levantamiento
- *               notificado:
+ *                 type: string
+ *                 enum: [NO REVISADO, APROBADO, RECHAZADO]
+ *                 description: Nuevo estado del aporte.
+ *               es_notificado:
  *                 type: boolean
- *                 description: Indica si se ha notificado al curador
+ *                 description: Indica si se realizó la notificación correspondiente.
  *               report:
- *                 type: string 
+ *                 type: string
+ *                 maxLength: 400
+ *                 description: Justificación obligatoria al aprobar o rechazar el aporte.
  *               user_id:
- *                 type: string 
- *                 description: ID del curador
+ *                 type: string
+ *                 format: email
+ *                 description: Correo del propietario, administrador o revisor.
  *     responses:
  *       200:
- *         description: OK
+ *         description: Estado del aporte actualizado correctamente.
  *         content:
  *           application/json:
  *             schema:
@@ -1286,54 +1530,124 @@ levantamientosController.listReviewer = async (req, res) => {
  *               properties:
  *                 status:
  *                   type: string
+ *                   example: ok
+ *                 message:
+ *                   type: string
+ *                   example: proyecto actualizado
+ *       400:
+ *         description: Identificador, estado o correo del revisor inválido.
+ *       403:
+ *         description: El usuario no tiene permisos o intenta revisar su propio aporte.
+ *       404:
+ *         description: Aporte no encontrado.
 */
 levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
   try {
-    // Actualiza el estado de notificado de un levantamiento
     if (!req.body.status)
       return res.status(400).send({ message: "Estado faltante" });
-    // if (!req.body.report)
-    //   return res.status(400).send({ message: "Reporte faltante" });
-    // if (!req.body.user_id)
-    //   return res.status(400).send({ message: "ID faltante" });
-    
-    const values = [req.user.email];
+    const reviewerEmail = req.user.email;
+    const contributionId = Number(req.params.id);
+
+    if (!reviewerEmail)
+      return res.status(400).send({ message: "Correo electrónico del revisor faltante" });
+    if (!Number.isInteger(contributionId) || contributionId <= 0)
+      return res.status(400).send({ message: "ID de aporte inválido" });
+    if (!REVIEW_STATUSES.has(req.body.status))
+      return res.status(400).send({ message: "Estado de aporte inválido" });
+
+    const isFinalDecision = req.body.status === "APROBADO" || req.body.status === "RECHAZADO";
+    const report = String(req.body.report || "").trim();
+
+    if (isFinalDecision && !report)
+      return res.status(400).send({ message: "La justificación es obligatoria" });
+    if (report.length > 400)
+      return res.status(400).send({ message: "La justificación no puede superar 400 caracteres" });
+
+    const values = [reviewerEmail];
     const fields = [];
     let index = 2;
 
     values.push(req.body.status)
     fields.push(`status = $${index++}`)
 
-    if(req.body.user_id){
-      values.push(req.user.email)
+    if (isFinalDecision) {
+      values.push(reviewerEmail)
       fields.push(`id_curador = $${index++}`)
 
       values.push(new Date())
       fields.push(`fecha_aceptacion = $${index++}`)
     }
 
-    if(req.body.report){
-      values.push(req.body.report)
+    if(report){
+      values.push(report)
       fields.push(`comentario_curador = $${index++}`)
     }
 
     if(req.body.respuestas){
-      values.push(JSON.stringify(req.body.respuestas))
+      values.push(req.body.respuestas)
       fields.push(`respuestas_ficha = $${index++}`)
     }
 
-    if(req.body.es_notificado){
+    if (req.body.es_notificado !== undefined) {
       values.push(req.body.es_notificado)
       fields.push(`es_notificado = $${index++}`)
     }
 
-    values.push(req.params.id)
 
-    const query = `
+    const removidos = Array.isArray(req.body.images_delete)
+      ? req.body.images_delete.filter(nombre => typeof nombre === 'string')
+      : [];
+    const nuevos = (req.files || []).map(file => ({ fileName: file.path, mimeType: file.mimetype }));
+    if (removidos.length || nuevos.length) {
+      const removidosIndex = index++;
+      const nuevosIndex = index++;
+      values.push(removidos, JSON.stringify(nuevos));
+      fields.push(`media_array = ((SELECT COALESCE(jsonb_agg(item ORDER BY posicion), '[]'::jsonb)
+        FROM jsonb_array_elements(COALESCE(NULLIF(NULLIF(registro.media_array, ''), 'null'), '[]')::jsonb)
+          WITH ORDINALITY AS medios(item, posicion)
+        WHERE NOT COALESCE(
+          COALESCE(item->>'file_name', regexp_replace(COALESCE(item->>'fileName', item->>'path'), '^.*/', ''))
+            = ANY($${removidosIndex}::text[]), false
+        )) || $${nuevosIndex}::jsonb)::text`);
+    }
+
+    const whereClause = `WHERE registro.id = $${index++} AND registro.usuario_id <> $1 AND (${permisoRevision("registro")} OR ${permisoRevision("registro", "NO REVISADO")})`;
+    values.push(contributionId);
+
+    let query = `
       UPDATE public.levantamientos AS registro
       SET ${fields.join(", ")}
-      WHERE registro.id = $${index} AND ${permisoRevision("registro")}
-    `
+      ${whereClause}
+      RETURNING id
+    `;
+
+    // Todo cambio acompañado de una justificación se registra en el historial en
+    // la misma sentencia, incluyendo el regreso de un aporte a revisión.
+    if (report) {
+      values.push(new Date());
+      const dateIndex = index++;
+      values.push(report);
+      const reportIndex = index++;
+      values.push(reviewerEmail);
+      const reviewerIndex = index++;
+
+      query = `
+        WITH updated AS (
+          ${query}
+        )
+        INSERT INTO public.levantamientos_mensajes(
+          levantamiento_id,
+          fecha_hora,
+          texto,
+          tipo_usuario,
+          usuario_id
+        )
+        SELECT id, $${dateIndex}, $${reportIndex}, 'REVISOR', $${reviewerIndex}
+        FROM updated
+        RETURNING levantamiento_id AS id
+      `;
+    }
+
     const updateSql = {
       text: query,
       values: values
@@ -1381,6 +1695,73 @@ levantamientosController.reviewerLevantamientosStatus = async (req, res) => {
  */
 levantamientosController.deleteLevantamiento = async (req, res) => {
   try {
+    const contributionId = Number(req.params.id);
+    const reviewerEmail = req.user.email;
+    const report = String(req.body?.report || "").trim();
+
+    if (!Number.isInteger(contributionId) || contributionId <= 0)
+      return res.status(400).send({ message: "ID de aporte inválido" });
+
+    // Cuando elimina una persona revisora, conserva el motivo como último evento
+    // del historial y vuelve a comprobar sus permisos sobre el proyecto.
+    if (report) {
+      if (!reviewerEmail)
+        return res.status(400).send({ message: "Correo electrónico del revisor faltante" });
+      if (!report)
+        return res.status(400).send({ message: "La justificación es obligatoria" });
+      if (report.length > 400)
+        return res.status(400).send({ message: "La justificación no puede superar 400 caracteres" });
+
+      const { rows } = await databasePool.query({
+        text: `
+          WITH authorized AS (
+            SELECT l.id
+            FROM public.levantamientos l
+            INNER JOIN public.proyectos p ON p.id = l.id_proyecto
+            WHERE l.id = $1
+              AND l.status = 'RECHAZADO'
+              AND l.usuario_id <> $2
+              AND (
+                p.id_propietario = $2
+                OR EXISTS (
+                  SELECT 1
+                  FROM public.proyectos_usuarios pu
+                  WHERE pu.proyecto_id = l.id_proyecto
+                    AND pu.correo = $2
+                    AND pu.rol IN ('administrar', 'revisar')
+                )
+              )
+          ), deleted AS (
+            DELETE FROM public.levantamientos l
+            USING authorized a
+            WHERE l.id = a.id
+            RETURNING l.id
+          )
+          INSERT INTO public.levantamientos_mensajes(
+            levantamiento_id,
+            fecha_hora,
+            texto,
+            tipo_usuario,
+            usuario_id
+          )
+          SELECT id, $3, $4, 'REVISOR', $2
+          FROM deleted
+          RETURNING levantamiento_id AS id
+        `,
+        values: [contributionId, reviewerEmail, new Date(), report]
+      });
+
+      if (!rows.length)
+        return res.status(403).send({
+          message: "No tienes permiso para eliminar este aporte o ya no está rechazado"
+        });
+
+      return res.status(200).send({
+        status: "ok",
+        message: "levantamiento eliminado"
+      });
+    }
+
     const deleteSql = {
       text: "DELETE FROM public.levantamientos WHERE id = $1 AND usuario_id = $2",
       values: [req.params.id, req.user.email]

@@ -19,12 +19,77 @@ const puedeAdministrarProyecto = `(
     WHERE acceso.proyecto_id = p.id AND acceso.correo = $1 AND acceso.rol = 'administrar'
   )
 )`;
-const rolesParticipante = new Set(['administrar', 'revisar', 'aporta', 'ver']);
 
+const PROJECT_ROLES = new Set(['administrar', 'revisar', 'aporta', 'ver']);
+const PROJECT_STATUSES = new Set(['SIN EVALUAR', 'EN REVISION', 'APROBADO', 'RECHAZADO']);
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PROJECT_CLASSIFICATION_MAX_LENGTH = 50;
+
+function normalizeProjectText(value) {
+  if (typeof value !== "string") return "";
+
+  return value
+    .trim()
+    .toLocaleLowerCase("es-MX")
+    .replace(/(^|[^\p{L}\p{M}])(\p{L})/gu, (_, separator, letter) => {
+      return `${separator}${letter.toLocaleUpperCase("es-MX")}`;
+    });
+}
+
+function validateProjectClassification(institucion, categoria, requireAll = true) {
+  if ((requireAll || institucion !== undefined) && !institucion) {
+    return "Falta la institución a la que pertenece el proyecto";
+  }
+  if ((requireAll || categoria !== undefined) && !categoria) {
+    return "Falta la categoría del proyecto";
+  }
+  if (institucion?.length > PROJECT_CLASSIFICATION_MAX_LENGTH) {
+    return `La institución no puede superar ${PROJECT_CLASSIFICATION_MAX_LENGTH} caracteres`;
+  }
+  if (categoria?.length > PROJECT_CLASSIFICATION_MAX_LENGTH) {
+    return `La categoría no puede superar ${PROJECT_CLASSIFICATION_MAX_LENGTH} caracteres`;
+  }
+  return null;
+}
+
+const PROJECT_FIELD_LABELS = {
+  nombre: 'Nombre del proyecto',
+  institucion: 'Institución',
+  lider: 'Líder del proyecto',
+  instrucciones: 'Instrucciones para participantes',
+  status: 'Estado',
+  comentario_curador: 'Comentario del curador',
+  comentario_usuario: 'Comentario del usuario',
+};
+const PROJECT_FIELD_MAX_LENGTH = 255;
+
+function findFieldExceedingMaxLength(fields) {
+  return Object.keys(PROJECT_FIELD_LABELS).find(
+    (field) => typeof fields[field] === 'string' && fields[field].length > PROJECT_FIELD_MAX_LENGTH
+  );
+}
+
+// objetivo es columna TEXT (sin tope real en la base de datos); este límite es
+// solo a nivel de aplicación, para evitar textos desproporcionados.
+const PROJECT_LONG_TEXT_FIELD_LABELS = {
+  objetivo: 'Objetivo del proyecto',
+};
+const PROJECT_LONG_TEXT_FIELD_MAX_LENGTH = 2500;
+
+function findLongTextFieldExceedingMaxLength(fields) {
+  return Object.keys(PROJECT_LONG_TEXT_FIELD_LABELS).find(
+    (field) =>
+      typeof fields[field] === 'string' &&
+      fields[field].length > PROJECT_LONG_TEXT_FIELD_MAX_LENGTH
+  );
+}
 
 /*********** Sección API de Proyectos *****************/
 
 /**
+ * Devuelve el detalle visible de un proyecto público, su resumen de aportes y
+ * las coordenadas publicables que alimentan el mapa.
  * @swagger
  * /projects/public:
  *   get:
@@ -135,6 +200,279 @@ projectsController.publicProjects = async (req, res) => {
     return res.status(400).send({ message: error.message });
   }
 
+};
+
+/**
+ * Devuelve la ficha pública de un aporte aprobado. La consulta deliberadamente
+ * omite ubicación, datos personales y archivos multimedia.
+ * @swagger
+ * /projects/public/{id}:
+ *   get:
+ *     tags: [Proyectos]
+ *     summary: Obtener el detalle de un proyecto público
+ *     description: Devuelve la información general, el resumen de aportes y las coordenadas públicas que alimentan el mapa.
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Identificador del proyecto
+ *     responses:
+ *       200:
+ *         description: Detalle del proyecto público
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 proyecto:
+ *                   type: object
+ *                 resumen:
+ *                   type: object
+ *                   properties:
+ *                     total:
+ *                       type: integer
+ *                     aprobados:
+ *                       type: integer
+ *                     revision:
+ *                       type: integer
+ *                     rechazados:
+ *                       type: integer
+ *                 aportes:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       id:
+ *                         type: integer
+ *                       latitud:
+ *                         type: number
+ *                       longitud:
+ *                         type: number
+ *       400:
+ *         description: Identificador inválido
+ *       404:
+ *         description: Proyecto público no encontrado
+ *       500:
+ *         description: Error al cargar el proyecto
+ */
+projectsController.publicProjectDetail = async (req, res) => {
+  try {
+    const projectId = Number(req.params.id);
+
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      return res.status(400).send({ message: "ID de proyecto inválido" });
+    }
+
+    const [{ rows: projects }, { rows: summaryRows }, { rows: contributions }] =
+      await Promise.all([
+        databasePool.query({
+          text: `
+            SELECT p.*,
+              p.region AS ruta,
+              CONCAT('apidev/', REPLACE(p.imagen, './', '')) AS path_media_folder
+            FROM public.proyectos p
+            WHERE p.id = $1
+              AND p.es_privada = false
+              AND p.activo = true
+            LIMIT 1
+          `,
+          values: [projectId],
+        }),
+        databasePool.query({
+          text: `
+            SELECT
+              COUNT(*)::integer AS total,
+              COUNT(*) FILTER (WHERE status = 'APROBADO')::integer AS aprobados,
+              COUNT(*) FILTER (WHERE status IN ('EN REVISION', 'EN REVISIÓN'))::integer AS revision,
+              COUNT(*) FILTER (WHERE status = 'RECHAZADO')::integer AS rechazados
+            FROM public.levantamientos
+            WHERE id_proyecto = $1
+          `,
+          values: [projectId],
+        }),
+        databasePool.query({
+          text: `
+            SELECT id, latitud, longitud
+            FROM public.levantamientos
+            WHERE id_proyecto = $1
+              AND status = 'APROBADO'
+              AND COALESCE(ubicacion_sensible, false) = false
+              AND COALESCE(ocultar_ficha, false) = false
+              AND latitud BETWEEN -90 AND 90
+              AND longitud BETWEEN -180 AND 180
+          `,
+          values: [projectId],
+        }),
+      ]);
+
+    if (!projects.length) {
+      return res.status(404).send({ message: "Proyecto público no encontrado" });
+    }
+
+    return res.status(200).send({
+      proyecto: projects[0],
+      resumen: summaryRows[0],
+      aportes: contributions,
+    });
+  } catch (error) {
+    return res.status(500).send({ message: "No fue posible cargar el proyecto público" });
+  }
+};
+
+/**
+ * @swagger
+ * /projects/public/{id}/contributions/{contributionId}:
+ *   get:
+ *     tags: [Proyectos]
+ *     summary: Obtener la ficha pública de un aporte
+ *     description: Devuelve respuestas y multimedia válida de un aporte aprobado y visible. No expone coordenadas, datos personales ni rutas internas.
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Identificador del proyecto
+ *       - in: path
+ *         name: contributionId
+ *         required: true
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: Identificador del aporte
+ *     responses:
+ *       200:
+ *         description: Ficha pública del aporte
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 id:
+ *                   type: integer
+ *                 fecha:
+ *                   type: string
+ *                   format: date-time
+ *                   nullable: true
+ *                 multimedia:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       tipo:
+ *                         type: string
+ *                         enum: [image, audio, video]
+ *                       mime:
+ *                         type: string
+ *                       url:
+ *                         type: string
+ *                       descripcion:
+ *                         type: string
+ *                 respuestas:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *       400:
+ *         description: Identificador inválido
+ *       404:
+ *         description: Ficha pública no encontrada
+ *       500:
+ *         description: Error al cargar la ficha
+ */
+projectsController.publicContributionDetail = async (req, res) => {
+  try {
+    const projectId = Number(req.params.id);
+    const contributionId = Number(req.params.contributionId);
+
+    if (
+      !Number.isInteger(projectId) ||
+      projectId <= 0 ||
+      !Number.isInteger(contributionId) ||
+      contributionId <= 0
+    ) {
+      return res.status(400).send({ message: "Identificador inválido" });
+    }
+
+    const { rows } = await databasePool.query({
+      text: `
+        SELECT l.id, l.fecha_levantamiento, l.respuestas_ficha::json AS respuestas_ficha,
+          l.media_array
+        FROM public.levantamientos l
+        INNER JOIN public.proyectos p ON p.id = l.id_proyecto
+        WHERE l.id = $1
+          AND l.id_proyecto = $2
+          AND l.status = 'APROBADO'
+          AND COALESCE(l.ocultar_ficha, false) = false
+          AND p.es_privada = false
+          AND p.activo = true
+        LIMIT 1
+      `,
+      values: [contributionId, projectId],
+    });
+
+    if (!rows.length) {
+      return res.status(404).send({ message: "Ficha pública no encontrada" });
+    }
+
+    const rawAnswers = rows[0].respuestas_ficha;
+    const answers = rawAnswers && typeof rawAnswers === "object" ? Object.values(rawAnswers) : [];
+    const publicAnswers = answers.filter(
+      (answer) => answer && String(answer.tipo || "").toLowerCase() !== "multimedia"
+    );
+    const multimediaQuestions = answers.filter(
+      (answer) => answer && String(answer.tipo || "").toLowerCase() === "multimedia"
+    );
+
+    let mediaFiles = [];
+    try {
+      mediaFiles = Array.isArray(rows[0].media_array)
+        ? rows[0].media_array
+        : JSON.parse(rows[0].media_array || "[]");
+    } catch {
+      mediaFiles = [];
+    }
+
+    const allowedMimeType = /^(image\/(jpeg|png|webp|gif)|audio\/(mpeg|mp4|ogg|wav|webm)|video\/(mp4|webm|ogg))$/i;
+    const publicMedia = mediaFiles.reduce((result, file, index) => {
+      const mimeType = String(file?.mimetype || file?.mimeType || "").toLowerCase();
+      const normalizedPath = String(file?.path || "")
+        .replaceAll("\\", "/")
+        .replace(/^\.\//, "")
+        .replace(/\/{2,}/g, "/");
+
+      if (
+        !allowedMimeType.test(mimeType) ||
+        !normalizedPath.startsWith("uploads/levantamientos/") ||
+        normalizedPath.includes("..") ||
+        !fs.existsSync(path.resolve(normalizedPath))
+      ) {
+        return result;
+      }
+
+      const question = multimediaQuestions[index];
+      result.push({
+        tipo: mimeType.split("/")[0],
+        mime: mimeType,
+        url: `/${normalizedPath}`,
+        descripcion:
+          question?.pregunta || question?.instrucciones || `Evidencia multimedia ${index + 1}`,
+      });
+      return result;
+    }, []);
+
+    return res.status(200).send({
+      id: rows[0].id,
+      fecha: rows[0].fecha_levantamiento,
+      multimedia: publicMedia,
+      respuestas: publicAnswers,
+    });
+  } catch (error) {
+    return res.status(500).send({ message: "No fue posible cargar la ficha del aporte" });
+  }
 };
 
 /**
@@ -462,6 +800,11 @@ projectsController.getRegisterProject = async (req, res) => {
     const userEmail = req.user.email;
     const id = req.params.id;
 
+    if (!userEmail) {
+      return res.status(400).send({ message: "Correo electr&oacute;nico faltante" });
+    }
+
+    // Permite cargar la configuración al propietario o a un participante con rol administrar.
     const query = `
       SELECT l.*,
         l.region as ruta,
@@ -505,15 +848,19 @@ projectsController.getRegisterProject = async (req, res) => {
  *         multipart/form-data:
  *           schema:
  *             type: object
+ *             required: [nombre, categoria, institucion]
  *             properties:
  *               nombre:
  *                 type: string
+ *                 maxLength: 255
  *                 description: Nombre del proyecto
  *               categoria:
  *                 type: string
+ *                 maxLength: 50
  *                 description: Categor&iacute;a del proyecto
  *               institucion:
  *                 type: string
+ *                 maxLength: 50
  *                 description: Instituci&oacute;n del proyecto
  *               file:
  *                 type: string
@@ -558,17 +905,23 @@ projectsController.getRegisterProject = async (req, res) => {
  */
 projectsController.createProject = async (req, res) => {
 
-  if (!req.body.nombre)
+  const nombre = normalizeProjectText(req.body.nombre);
+  if (!nombre)
     return res.status(400).send({ message: "Falta el nombre del proyecto" });
+
+  const institucion = normalizeProjectText(req.body.institucion);
+  const categoria = normalizeProjectText(req.body.categoria);
+  const classificationError = validateProjectClassification(institucion, categoria);
+  if (classificationError) return res.status(400).send({ message: classificationError });
 
   const url_first_image = req.file ? req.file.path : null;
   let esInstitucion = req.body.esInstitucion == "1" ? true : false;
 
   try {
     const fields = {
-      nombre: req.body.nombre,
-      categoria: req.body.categoria,
-      institucion: req.body.institucion,
+      nombre,
+      categoria,
+      institucion,
       imagen: url_first_image,
       activo: true,
       id_propietario: req.user.email,
@@ -582,6 +935,20 @@ projectsController.createProject = async (req, res) => {
       es_institucion: esInstitucion,
       es_privada: true,
     };
+
+    const campoDemasiadoLargo = findFieldExceedingMaxLength(fields);
+    if (campoDemasiadoLargo) {
+      return res.status(400).send({
+        message: `El campo "${PROJECT_FIELD_LABELS[campoDemasiadoLargo]}" no puede superar ${PROJECT_FIELD_MAX_LENGTH} caracteres.`,
+      });
+    }
+
+    const campoLargoDemasiadoLargo = findLongTextFieldExceedingMaxLength(fields);
+    if (campoLargoDemasiadoLargo) {
+      return res.status(400).send({
+        message: `El campo "${PROJECT_LONG_TEXT_FIELD_LABELS[campoLargoDemasiadoLargo]}" no puede superar ${PROJECT_LONG_TEXT_FIELD_MAX_LENGTH} caracteres.`,
+      });
+    }
 
     const filteredEntries = Object.entries(fields)
       .filter(([_, value]) => value !== null && value !== undefined);
@@ -645,12 +1012,15 @@ projectsController.createProject = async (req, res) => {
  *                 description: ID del proyecto
  *               nombre:
  *                 type: string
+ *                 maxLength: 255
  *                 description: Nombre del proyecto
  *               categoria:
  *                 type: string
+ *                 maxLength: 50
  *                 description: Categor&iacute del proyecto
  *               institucion:
  *                 type: string
+ *                 maxLength: 50
  *                 description: Instituci&oacute;n del proyecto
  *               imagen:
  *                 type: string (optional)
@@ -704,6 +1074,16 @@ projectsController.updateProject = async (req, res) => {
   console.log("update project");
   let esInstitucion = req.body.esInstitucion == "1" ? true : false;
 
+  const nombre = req.body.nombre === undefined ? undefined : normalizeProjectText(req.body.nombre);
+  const institucion =
+    req.body.institucion === undefined
+      ? undefined
+      : normalizeProjectText(req.body.institucion);
+  const categoria =
+    req.body.categoria === undefined ? undefined : normalizeProjectText(req.body.categoria);
+  const classificationError = validateProjectClassification(institucion, categoria, false);
+  if (classificationError) return res.status(400).send({ message: classificationError });
+
   try {
     const privacy = req.body.isPrivate;
     if (privacy !== undefined && ![true, false, 'true', 'false'].includes(privacy)) {
@@ -712,9 +1092,9 @@ projectsController.updateProject = async (req, res) => {
     const makePrivate = privacy === true || privacy === 'true';
     const publish = privacy === false || privacy === 'false';
     const fields = {
-      nombre: req.body.nombre,
-      categoria: req.body.categoria, // cambiar descripcion por categoria
-      institucion: req.body.institucion,
+      nombre,
+      categoria, // cambiar descripcion por categoria
+      institucion,
       ficha_proyecto: JSON.stringify(req.body.ficha_proyecto),
       lider: req.body.lider,
       objetivo: req.body.objetivo,
@@ -724,6 +1104,20 @@ projectsController.updateProject = async (req, res) => {
       es_privada: privacy === undefined ? undefined : makePrivate,
       status: makePrivate ? 'SIN EVALUAR' : undefined,
     };
+
+    const campoDemasiadoLargo = findFieldExceedingMaxLength(fields);
+    if (campoDemasiadoLargo) {
+      return res.status(400).send({
+        message: `El campo "${PROJECT_FIELD_LABELS[campoDemasiadoLargo]}" no puede superar ${PROJECT_FIELD_MAX_LENGTH} caracteres.`,
+      });
+    }
+
+    const campoLargoDemasiadoLargo = findLongTextFieldExceedingMaxLength(fields);
+    if (campoLargoDemasiadoLargo) {
+      return res.status(400).send({
+        message: `El campo "${PROJECT_LONG_TEXT_FIELD_LABELS[campoLargoDemasiadoLargo]}" no puede superar ${PROJECT_LONG_TEXT_FIELD_MAX_LENGTH} caracteres.`,
+      });
+    }
 
     const filteredEntries = Object.entries(fields)
       .filter(([_, value]) => value !== null && value !== undefined);
@@ -768,7 +1162,7 @@ projectsController.updateProject = async (req, res) => {
                     WHERE p.id = $3 AND ${puedeAdministrarProyecto}`,
         values: [req.user.email, url_first_image, req.params.id]
       });
-      if (!rowCount) return res.status(404).send({ message: 'Proyecto no disponible para este cambio.' });
+      if (!rows.length) return res.status(404).send({ message: 'Proyecto no disponible para este cambio.' });
       if (rows[0].imagen) fs.unlink(rows[0].imagen, () => {});
     }
 
@@ -961,6 +1355,10 @@ projectsController.sharedProjectsUserList = async (req, res) => {
  *               rol:
  *                 type: string
  *                 description: Rol del usuario en el proyecto (administrar, revisar, aporta, ver)
+ *               message:
+ *                 type: string
+ *                 maxLength: 500
+ *                 description: Mensaje personalizado que acompa&ntilde;a la invitaci&oacute;n
  *     responses:
  *       200:
  *         description: OK
@@ -974,27 +1372,58 @@ projectsController.sharedProjectsUserList = async (req, res) => {
  *                   description: Estado de la operaci n
  */
 projectsController.sharedProjectsUserAdd = async (req, res) => {
-  const { email, rol, message } = req.body || {};
-  if (typeof email !== 'string' || !email.trim() || !rolesParticipante.has(rol)) {
-    return res.status(400).send({ message: 'Indica un correo y un rol de participante válido.' });
-  }
-  const correo = email.trim();
+  const project = req.params.project;
+
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const message = String(req.body.message || '').trim();
+  const role = req.body.rol;
+
+  // Valida los datos y evita participantes duplicados en el proyecto.
+  if (!EMAIL_PATTERN.test(email))
+    return res.status(400).send({ message: "Ingresa un correo electrónico válido" });
+  if (!PROJECT_ROLES.has(role))
+    return res.status(400).send({ message: "El permiso indicado no es válido" });
+  if (!message)
+    return res.status(400).send({ message: "El mensaje de invitación es obligatorio" });
+  if (message.length > 500)
+    return res.status(400).send({ message: "El mensaje de invitación no debe superar 500 caracteres" });
 
   try {
+    const { rows: projects } = await databasePool.query({
+      text: `SELECT p.id, id_propietario FROM public.proyectos p WHERE p.id = $2 AND activo = true AND ${puedeAdministrarProyecto}`,
+      values: [req.user.email, project]
+    });
+
+    if (!projects.length)
+      return res.status(404).send({ message: "El proyecto no existe" });
+    if (String(projects[0].id_propietario).toLowerCase() === email)
+      return res.status(400).send({ message: "La persona propietaria ya pertenece al proyecto" });
+
+    const { rows: existingUsers } = await databasePool.query({
+      text: `
+        SELECT id FROM public.proyectos_usuarios
+        WHERE proyecto_id = $1 AND LOWER(correo) = $2
+      `,
+      values: [project, email]
+    });
+
+    if (existingUsers.length)
+      return res.status(409).send({ message: "La persona ya participa en este proyecto" });
+
     const { rows } = await databasePool.query({
       text: `INSERT INTO public.proyectos_usuarios
           (proyecto_id, correo, rol, created_date, es_notificado, texto)
         SELECT p.id, $3, $4, $5, true, $6 FROM public.proyectos p
-        WHERE p.id = $2 AND ${puedeAdministrarProyecto}
+        WHERE p.id = $2 AND p.activo = true AND ${puedeAdministrarProyecto}
         RETURNING *`,
-      values: [req.user.email, req.params.project, correo, rol, new Date(), message],
+      values: [req.user.email, project, email, role, new Date(), message],
     });
     if (!rows.length) return res.status(404).send({ message: 'Proyecto no disponible.' });
 
     try {
       const mailer = new Mailer();
       mailer.templateGuestUser();
-      await mailer.send('Invitación a participar ', correo);
+      await mailer.send("Invitación a participar ", email);
     } catch (error) {
       console.log(error);
     }
@@ -1095,9 +1524,12 @@ projectsController.sharedProjectsUserRemove = async (req, res) => {
  * 
  */
 projectsController.sharedProjectsUserUpdate = async (req, res) => {
-  if (!rolesParticipante.has(req.body?.rol)) {
+  if (!PROJECT_ROLES.has(req.body?.rol)) {
     return res.status(400).send({ message: 'El rol de participante no es válido.' });
   }
+
+  if (!PROJECT_ROLES.has(req.body.rol))
+    return res.status(400).send({ message: "El permiso indicado no es válido" });
 
   try {
     const { rowCount } = await databasePool.query({
@@ -1202,6 +1634,7 @@ projectsController.raisingProjectsUserList = async (req, res) => {
  */
 projectsController.reviewerProjects = async (req, res) => {
   try {
+    const userEmail = req.user.email;
     if (!req.user.puedeRevisarProyectos) {
       return res.status(403).send({ message: 'Tu cuenta no puede revisar proyectos.' });
     }
@@ -1215,7 +1648,22 @@ projectsController.reviewerProjects = async (req, res) => {
     const offset = (page - 1) * limit;
     const status = req.body.status || '';
 
-    // Obtiene la lista de proyectos pendientes de revisi n de un usuario
+    const accessFilter = req.isLevantamientoAdmin
+      ? ''
+      : `AND (
+          l.id_propietario = $4
+          OR EXISTS (
+            SELECT 1
+            FROM public.proyectos_usuarios pu
+            WHERE pu.proyecto_id = l.id
+              AND LOWER(pu.correo) = $4
+              AND pu.rol IN ('administrar', 'revisar')
+          )
+        )`;
+    const countAccessFilter = accessFilter.replaceAll('$4', '$2');
+
+    // El administrador global ve todos los proyectos; los demás conservan
+    // el alcance concedido por propiedad o participación en cada proyecto.
     const query = `
       SELECT l.*,
             l.region AS ruta,
@@ -1225,6 +1673,7 @@ projectsController.reviewerProjects = async (req, res) => {
       FROM public.proyectos AS l
       LEFT JOIN public.levantamientos l2 on l2.id_proyecto = l.id
       WHERE l.status = $1
+      ${accessFilter}
       GROUP BY l.id
       ORDER BY l.id DESC
       LIMIT  $2
@@ -1236,11 +1685,20 @@ projectsController.reviewerProjects = async (req, res) => {
       SELECT COUNT(*) AS total
       FROM public.proyectos AS l
       WHERE l.status = $1
+      ${countAccessFilter}
     `;
 
     const [{ rows: proyectos }, { rows: countRows }] = await Promise.all([
-      databasePool.query({ text: query, values: [status, limit, offset] }),
-      databasePool.query({ text: countQuery, values: [status] })
+      databasePool.query({
+        text: query,
+        values: req.isLevantamientoAdmin
+          ? [status, limit, offset]
+          : [status, limit, offset, userEmail]
+      }),
+      databasePool.query({
+        text: countQuery,
+        values: req.isLevantamientoAdmin ? [status] : [status, userEmail]
+      })
     ]);
 
     const total = Number(countRows[0].total);
@@ -1317,19 +1775,21 @@ projectsController.reviewerProjectsStatus = async (req, res) => {
       text: `UPDATE public.proyectos p
         SET status = 'EN REVISION', es_privada = true
         WHERE p.id = $2 AND p.activo = true AND ${puedeAdministrarProyecto}
-          AND p.status IN ('SIN EVALUAR', 'RECHAZADO', 'APROBADO')`,
+          AND p.status IN ('SIN EVALUAR', 'RECHAZADO', 'APROBADO')
+        RETURNING id, status, es_privada`,
       values: [req.user.email, req.params.id],
     } : {
       text: `UPDATE public.proyectos p
         SET status = $3, id_curador = $1, fecha_aceptacion = CURRENT_TIMESTAMP,
           comentario_curador = COALESCE($4, p.comentario_curador),
           es_notificado = COALESCE($5, p.es_notificado), es_privada = ($3 <> 'APROBADO')
-        WHERE p.id = $2 AND p.activo = true AND p.status = 'EN REVISION'`,
+        WHERE p.id = $2 AND p.activo = true AND p.status = 'EN REVISION'
+        RETURNING id, status, es_privada`,
       values: [req.user.email, req.params.id, status, report ?? null, es_notificado ?? null],
     };
-    const { rowCount } = await databasePool.query(consulta);
-    if (!rowCount) return res.status(404).send({ message: 'Proyecto no disponible para este cambio.' });
-    return res.status(200).send({ status: 'ok', message: 'Proyecto actualizado' });
+    const { rows } = await databasePool.query(consulta);
+    if (!rows.length) return res.status(404).send({ message: 'Proyecto no disponible para este cambio.' });
+    return res.status(200).send({ status: 'ok', message: 'Proyecto actualizado', proyecto: rows[0] });
   } catch (error) {
     return res.status(400).send({ message: error.message });
   }

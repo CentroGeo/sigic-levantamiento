@@ -1,11 +1,11 @@
-function permisoRevision(registro) {
+function permisoRevision(registro, estadoPendiente = "SIN EVALUAR") {
   return `EXISTS (
     SELECT 1 FROM public.proyectos proyecto
     WHERE proyecto.id = ${registro}.id_proyecto
       AND (
         proyecto.id_propietario = $1
         OR (
-          (${registro}.id_curador = $1 OR (${registro}.id_curador IS NULL AND ${registro}.status = 'SIN EVALUAR'))
+          (${registro}.id_curador = $1 OR (${registro}.id_curador IS NULL AND ${registro}.status = '${estadoPendiente}'))
           AND EXISTS (
             SELECT 1 FROM public.proyectos_usuarios participante
             WHERE participante.proyecto_id = proyecto.id
